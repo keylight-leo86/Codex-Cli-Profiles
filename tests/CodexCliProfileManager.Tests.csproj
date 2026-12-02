@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net48</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <RootNamespace>CodexCliProfileManager</RootNamespace>
+    <AssemblyName>CodexCliProfileManager.Tests</AssemblyName>
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="System.Runtime.Serialization" />
+    <Reference Include="System.Security" />
+    <Compile Include="../src/**/*.cs" Exclude="../src/Program.cs" />
+    <Compile Include="TestRunner.cs" />
+    <EmbeddedResource Include="../src/openai-model-capabilities.json" LogicalName="CodexCliProfileManager.openai-model-capabilities.json" />
+  </ItemGroup>
+</Project>

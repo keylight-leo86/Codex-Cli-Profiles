@@ -1,0 +1,30 @@
+# Visual Studio and compiler output
+.vs/
+*.suo
+*.user
+bin/
+obj/
+*.exe
+*.pdb
+
+# Local settings, credentials and Codex sessions
+.env
+.env.*
+.codex/
+data/
+portable.mode
+codex-home/
+settings.txt
+providers.v1.dat
+models.v1.json
+fetched-models.v1.json
+*.config.toml
+auth.json
+sessions/
+archived_sessions/
+session_index.jsonl
+history.jsonl
+
+# Backups and temporary files
+*.bak
+*.tmp

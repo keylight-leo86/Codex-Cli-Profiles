@@ -1,0 +1,19 @@
+name: Windows build and tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build and test with the Framework compiler
+        shell: powershell
+        run: .\build.ps1 -BuildTests
+      - name: Build the solution
+        run: dotnet build .\CodexCliProfileManager.sln --configuration Release
+      - name: Run the SDK-built tests
+        run: .\tests\bin\Release\net48\CodexCliProfileManager.Tests.exe
