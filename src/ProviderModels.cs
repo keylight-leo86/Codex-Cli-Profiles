@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Runtime.Serialization.Json;
 using System.Text;
-using System.Text.RegularExpressions;
+using System.Threading;
+using System.Xml;
 
 namespace CodexCliProfileManager
 {
@@ -21,6 +23,13 @@ namespace CodexCliProfileManager
         /// </summary>
         public static List<string> FetchModelIds(string baseUrl, string apiKey, int timeoutMs)
         {
+            return FetchModelIds(baseUrl, apiKey, timeoutMs, CancellationToken.None, null);
+        }
+
+        /// <summary>支持取消令牌与阶段提示的模型列表获取。仅在路径不存在或空列表时回退 /v1/models。</summary>
+        public static List<string> FetchModelIds(string baseUrl, string apiKey, int timeoutMs,
+            CancellationToken cancellationToken, Action<string> reportProgress)
+        {
             if (String.IsNullOrWhiteSpace(baseUrl))
                 throw new InvalidOperationException("API Base URL 为空。");
             if (String.IsNullOrWhiteSpace(apiKey))
@@ -37,95 +46,132 @@ namespace CodexCliProfileManager
 
             EnsureTls();
             Exception lastError = null;
-            foreach (string candidate in candidates)
+            for (int i = 0; i < candidates.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                string candidate = candidates[i];
+                if (reportProgress != null)
+                {
+                    Uri candidateUri;
+                    string path = Uri.TryCreate(candidate, UriKind.Absolute, out candidateUri)
+                        ? candidateUri.AbsolutePath : candidate;
+                    reportProgress("正在请求 " + parsed.Host + path + "…");
+                }
                 try
                 {
-                    List<string> models = RequestModelIds(candidate, apiKey, timeoutMs);
+                    List<string> models = RequestModelIds(candidate, apiKey, timeoutMs, cancellationToken);
                     if (models.Count > 0) return models;
                     lastError = new InvalidOperationException(
                         "端点 " + candidate + " 返回的模型列表为空。");
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (WebException ex)
                 {
-                    // 404/405 等端点不存在的情况继续尝试下一个候选；其余网络错误也继续。
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
                     lastError = ex;
+                    if (!ShouldFallbackToNextCandidate(ex))
+                        break;
                 }
             }
             throw new InvalidOperationException(
                 "无法从提供商获取模型列表：" + (lastError == null ? "未知错误" : lastError.Message));
         }
 
-        private static List<string> RequestModelIds(string url, string apiKey, int timeoutMs)
+        /// <summary>仅当端点返回 404/405/501 时值得尝试 /v1/models；鉴权失败或网络超时直接短路。</summary>
+        internal static bool ShouldFallbackToNextCandidate(WebException ex)
+        {
+            if (ex == null) return false;
+            var response = ex.Response as HttpWebResponse;
+            if (response == null) return false;
+            return response.StatusCode == HttpStatusCode.NotFound ||
+                response.StatusCode == HttpStatusCode.MethodNotAllowed ||
+                response.StatusCode == HttpStatusCode.NotImplemented;
+        }
+
+        private static List<string> RequestModelIds(string url, string apiKey, int timeoutMs,
+            CancellationToken cancellationToken)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET";
             request.Timeout = timeoutMs;
             request.ReadWriteTimeout = timeoutMs;
-            request.UserAgent = "CodexCliProfileManager/1.2";
+            request.UserAgent = "CodexCliProfileManager/" + AppVersion.Semantic;
             request.Headers.Add("Authorization", "Bearer " + apiKey);
 
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (var stream = response.GetResponseStream())
+            using (cancellationToken.Register(delegate
             {
-                if (stream == null)
-                    throw new InvalidOperationException("提供商返回了空响应。");
-                string body;
-                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                try { request.Abort(); }
+                catch { }
+            }))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using (var response = (HttpWebResponse)request.GetResponse())
+                using (var stream = response.GetResponseStream())
                 {
-                    body = reader.ReadToEnd();
+                    if (stream == null)
+                        throw new InvalidOperationException("提供商返回了空响应。");
+                    string body;
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        body = reader.ReadToEnd();
+                    }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    List<string> models = ParseModelIds(body);
+                    if (models.Count == 0)
+                        throw new InvalidOperationException("响应中没有解析到模型 ID。");
+                    return models;
                 }
-                List<string> models = ParseModelIds(body);
-                if (models.Count == 0)
-                    throw new InvalidOperationException("响应中没有解析到模型 ID。");
-                return models;
             }
         }
 
-        /// <summary>提取响应中 data 数组（或全文）里的 "id" 字符串值。</summary>
+        /// <summary>提取响应中 data（或顶层数组 / models）条目直属的 "id" 字符串值。</summary>
         internal static List<string> ParseModelIds(string body)
         {
             var result = new List<string>();
             if (String.IsNullOrWhiteSpace(body)) return result;
 
-            int dataIndex = body.IndexOf("\"data\"", StringComparison.Ordinal);
-            string scope = dataIndex >= 0 ? body.Substring(dataIndex) : body;
-
-            MatchCollection matches = Regex.Matches(scope, "\"id\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"");
-            foreach (Match match in matches)
+            XmlDocument document;
+            try
             {
-                string id = UnescapeJson(match.Groups[1].Value);
-                if (!String.IsNullOrWhiteSpace(id) && !result.Contains(id))
+                document = new XmlDocument { XmlResolver = null };
+                using (var reader = JsonReaderWriterFactory.CreateJsonReader(
+                    Encoding.UTF8.GetBytes(body), XmlDictionaryReaderQuotas.Max))
+                {
+                    document.Load(reader);
+                }
+            }
+            catch (XmlException)
+            {
+                return result;
+            }
+
+            XmlElement root = document.DocumentElement;
+            if (root == null) return result;
+
+            XmlNodeList items = root.SelectNodes("data/item");
+            if (items == null || items.Count == 0)
+                items = root.SelectNodes("models/item");
+            if ((items == null || items.Count == 0) && root.GetAttribute("type") == "array")
+                items = root.SelectNodes("item");
+            if (items == null) return result;
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (XmlNode node in items)
+            {
+                var item = node as XmlElement;
+                if (item == null) continue;
+                XmlElement idElement = item["id"];
+                if (idElement == null) continue;
+                string id = idElement.InnerText;
+                if (!String.IsNullOrWhiteSpace(id) && seen.Add(id))
                     result.Add(id);
             }
             result.Sort(StringComparer.OrdinalIgnoreCase);
             return result;
-        }
-
-        private static string UnescapeJson(string value)
-        {
-            var sb = new StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                if (c == '\\' && i + 1 < value.Length)
-                {
-                    i++;
-                    char escaped = value[i];
-                    switch (escaped)
-                    {
-                        case 'n': sb.Append('\n'); break;
-                        case 'r': sb.Append('\r'); break;
-                        case 't': sb.Append('\t'); break;
-                        default: sb.Append(escaped); break;
-                    }
-                }
-                else
-                {
-                    sb.Append(c);
-                }
-            }
-            return sb.ToString();
         }
 
         private static void EnsureTls()

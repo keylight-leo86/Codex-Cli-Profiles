@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Xml;
 
 namespace CodexCliProfileManager
 {
@@ -200,7 +202,7 @@ namespace CodexCliProfileManager
         {
             var entry = GetFetched((providerId ?? "").Trim());
             return entry != null && String.Equals(NormalizeBaseUrl(entry.BaseUrl),
-                NormalizeBaseUrl(baseUrl), StringComparison.Ordinal)
+                NormalizeBaseUrl(baseUrl), StringComparison.OrdinalIgnoreCase)
                 ? entry.Models.ToArray() : new string[0];
         }
 
@@ -305,56 +307,49 @@ namespace CodexCliProfileManager
             AtomicFile.WriteAllText(fetchedModelsPath, sb.ToString());
         }
 
-        /// <summary>解析自产格式：花括号配平提取 providers 数组内每个对象。</summary>
+        /// <summary>使用 .NET 内置 JSON 读取器解析 fetched-models.v1.json。</summary>
         private static List<FetchedProviderModels> ParseFetchedFile(string content)
         {
             var result = new List<FetchedProviderModels>();
-            if (String.IsNullOrEmpty(content)) return result;
+            if (String.IsNullOrWhiteSpace(content)) return result;
 
-            int providersIndex = content.IndexOf("\"providers\"", StringComparison.Ordinal);
-            if (providersIndex < 0) return result;
-            int arrayStart = content.IndexOf('[', providersIndex);
-            if (arrayStart < 0) return result;
-
-            int depth = 0;
-            int objectStart = -1;
-            for (int i = arrayStart; i < content.Length; i++)
+            var document = new XmlDocument { XmlResolver = null };
+            using (var reader = JsonReaderWriterFactory.CreateJsonReader(
+                Encoding.UTF8.GetBytes(content), XmlDictionaryReaderQuotas.Max))
             {
-                char c = content[i];
-                if (c == '{')
+                document.Load(reader);
+            }
+
+            XmlElement root = document.DocumentElement;
+            if (root == null) return result;
+            XmlNodeList items = root.SelectNodes("providers/item");
+            if (items == null) return result;
+
+            foreach (XmlNode node in items)
+            {
+                var item = node as XmlElement;
+                if (item == null) continue;
+                XmlElement providerIdElement = item["provider_id"];
+                string providerId = providerIdElement == null ? null : providerIdElement.InnerText;
+                if (String.IsNullOrWhiteSpace(providerId)) continue;
+
+                var entry = new FetchedProviderModels();
+                entry.ProviderId = providerId;
+                XmlElement baseUrlElement = item["base_url"];
+                entry.BaseUrl = baseUrlElement == null ? "" : baseUrlElement.InnerText;
+
+                XmlNodeList modelNodes = item.SelectNodes("models/item");
+                if (modelNodes != null)
                 {
-                    if (depth == 0) objectStart = i;
-                    depth++;
-                }
-                else if (c == '}')
-                {
-                    depth--;
-                    if (depth == 0 && objectStart >= 0)
+                    foreach (XmlNode modelNode in modelNodes)
                     {
-                        FetchedProviderModels entry = ParseFetchedObject(
-                            content.Substring(objectStart, i - objectStart + 1));
-                        if (entry != null) result.Add(entry);
-                        objectStart = -1;
+                        string model = modelNode.InnerText;
+                        if (!String.IsNullOrEmpty(model)) entry.Models.Add(model);
                     }
-                    if (depth < 0) break;
                 }
-                else if (c == ']' && depth == 0)
-                {
-                    break;
-                }
+                result.Add(entry);
             }
             return result;
-        }
-
-        private static FetchedProviderModels ParseFetchedObject(string block)
-        {
-            string providerId = ExtractJsonString(block, "\"provider_id\"");
-            if (String.IsNullOrWhiteSpace(providerId)) return null;
-            var entry = new FetchedProviderModels();
-            entry.ProviderId = providerId;
-            entry.BaseUrl = ExtractJsonString(block, "\"base_url\"") ?? "";
-            entry.Models = ExtractJsonStringArray(block, "\"models\"");
-            return entry;
         }
 
         internal static string ExtractJsonString(string block, string key)
@@ -392,51 +387,6 @@ namespace CodexCliProfileManager
                 i++;
             }
             return sb.ToString();
-        }
-
-        internal static List<string> ExtractJsonStringArray(string block, string key)
-        {
-            var result = new List<string>();
-            int keyIndex = block.IndexOf(key, StringComparison.Ordinal);
-            if (keyIndex < 0) return result;
-            int arrayStart = block.IndexOf('[', keyIndex);
-            if (arrayStart < 0) return result;
-            int arrayEnd = block.IndexOf(']', arrayStart);
-            if (arrayEnd < 0) arrayEnd = block.Length;
-            int i = arrayStart + 1;
-            while (i < arrayEnd)
-            {
-                while (i < arrayEnd && Char.IsWhiteSpace(block[i])) i++;
-                if (i >= arrayEnd || block[i] != '"') { i++; continue; }
-                i++;
-                var sb = new StringBuilder();
-                while (i < arrayEnd && block[i] != '"')
-                {
-                    char c = block[i];
-                    if (c == '\\' && i + 1 < arrayEnd)
-                    {
-                        i++;
-                        char escaped = block[i];
-                        switch (escaped)
-                        {
-                            case '\\': sb.Append('\\'); break;
-                            case '"': sb.Append('"'); break;
-                            case 'n': sb.Append('\n'); break;
-                            case 'r': sb.Append('\r'); break;
-                            case 't': sb.Append('\t'); break;
-                            default: sb.Append(escaped); break;
-                        }
-                    }
-                    else
-                    {
-                        sb.Append(c);
-                    }
-                    i++;
-                }
-                if (sb.Length > 0) result.Add(sb.ToString());
-                i++;
-            }
-            return result;
         }
 
         private static string EncodeField(string value)

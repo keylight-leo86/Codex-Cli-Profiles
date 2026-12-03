@@ -7,19 +7,19 @@ namespace CodexCliProfileManager
     internal sealed class CodexPermissions
     {
         public static readonly CodexPermissions Inherit = new CodexPermissions(
-            "inherit", "沿用 Codex 配置", "沙箱和审批由现有 Codex 配置决定。");
+            "inherit", "沿用 Codex 配置", "不额外覆盖沙箱与审批策略，完全沿用现有 Codex 全局配置（最稳妥）。");
         public static readonly CodexPermissions ReadOnly = new CodexPermissions(
-            "read-only", "只读", "使用只读沙箱，不请求提升权限。",
+            "read-only", "只读", "仅允许读取与分析，禁止改文件且不请求提权（最安全，适合代码审查与问答）。",
             "--sandbox", "read-only", "--ask-for-approval", "never");
         public static readonly CodexPermissions Ask = new CodexPermissions(
-            "ask", "请求审批", "允许在工作区编辑；需要额外权限时由你审批。",
+            "ask", "请求审批", "允许在工作区编辑；执行越权或高风险命令前由你确认（兼顾安全与效率）。",
             "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
             "--config", "approvals_reviewer=user");
         public static readonly CodexPermissions AutoReview = new CodexPermissions(
-            "auto-review", "自动审批", "允许在工作区编辑；由 Codex 审查权限请求，需要 CLI 支持自动审批。",
+            "auto-review", "自动审批", "允许在工作区编辑，权限请求由 Codex 自动审查（减少打断；需 CLI 支持 --approve-for-me）。",
             "--approve-for-me");
         public static readonly CodexPermissions FullAccess = new CodexPermissions(
-            "full-access", "完全访问", "无文件系统沙箱，也不会请求命令审批。仅在可信环境中使用。",
+            "full-access", "完全访问", "关闭文件沙箱且免审批直接执行命令（效率最高、风险最大，仅建议在可信仓库使用）。",
             "--sandbox", "danger-full-access", "--ask-for-approval", "never");
 
         public static readonly CodexPermissions[] Options = { Inherit, ReadOnly, Ask, AutoReview, FullAccess };

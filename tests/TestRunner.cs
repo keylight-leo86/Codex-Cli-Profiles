@@ -2,7 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
+using System.Net;
 using System.Text;
+using System.Threading;
 
 namespace CodexCliProfileManager
 {
@@ -49,6 +52,11 @@ namespace CodexCliProfileManager
                 TestSessionIsolationEnvironment(tempRoot);
                 TestProfileStoreHomeSwitch(tempRoot);
                 TestPortablePaths(tempRoot);
+                TestAppVersionAndFileNameSanitization();
+                TestSessionCommandHomeOverride(tempRoot);
+                TestCancellationSupport(tempRoot);
+                TestReasoningLogicAndMainModelJson(tempRoot);
+                TestAppUpdater(tempRoot);
             }
             finally
             {
@@ -87,7 +95,6 @@ namespace CodexCliProfileManager
             settings.MainKeyEnv = "";                       // 触发自动变量名
             settings.Reasoning = "";
             settings.ServiceTier = "auto";
-            settings.SlimCli = true;
             return settings;
         }
 
@@ -196,19 +203,18 @@ namespace CodexCliProfileManager
                 "往返：自动密钥变量名", parsed.EnvKey);
             Check(parsed.Reasoning == "" && parsed.ServiceTier == "auto",
                 "往返：推理强度与响应速度", parsed.Reasoning + "/" + parsed.ServiceTier);
-            Check(parsed.SlimFeatures, "往返：精简 CLI 开关");
 
             string rejected;
             ManagedProfile unused;
             Check(!ManagedTomlParser.TryParse("model = \"x\"", out unused, out rejected),
                 "无受管标记的文件被拒绝");
 
-            // 旧版（含视觉 MCP 段）Profile 仍可载入，视觉段被忽略。
+            // 旧版（含视觉 MCP 段或旧精简段）Profile 仍可载入，历史段被忽略。
             string legacy = TomlGenerator.Build(settings)
                 .Replace("wire_api = \"responses\"",
-                    "wire_api = \"responses\"\r\n\r\n[mcp_servers.qwen_vision]\r\nenabled = true\r\ncommand = \"python\"\r\n\r\n[mcp_servers.qwen_vision.env]\r\nVISION_MODEL = \"old\"\r\n");
+                    "wire_api = \"responses\"\r\n\r\n[features]\r\napps = false\r\n\r\n[mcp_servers.qwen_vision]\r\nenabled = true\r\ncommand = \"python\"\r\n\r\n[mcp_servers.qwen_vision.env]\r\nVISION_MODEL = \"old\"\r\n");
             ok = ManagedTomlParser.TryParse(legacy, out parsed, out error);
-            Check(ok && parsed.Model == settings.Model, "旧版含视觉段的 Profile 可载入且忽略视觉内容",
+            Check(ok && parsed.Model == settings.Model, "旧版含历史段的 Profile 可载入且忽略旧内容",
                 error);
         }
 
@@ -216,19 +222,13 @@ namespace CodexCliProfileManager
         {
             var settings = MakeSampleSettings();
             string toml = TomlGenerator.Build(settings);
-            Check(toml.IndexOf("mcp_servers", StringComparison.Ordinal) < 0 ||
-                toml.IndexOf("mcp_servers.qwen_vision", StringComparison.Ordinal) < 0,
-                "生成 TOML 无 qwen_vision 视觉 MCP 段");
+            Check(toml.IndexOf("mcp_servers", StringComparison.Ordinal) < 0,
+                "生成 TOML 完全不写 MCP 段（继承桌面端完整工具）");
             Check(toml.IndexOf("qwen_vision", StringComparison.Ordinal) < 0 &&
                 toml.IndexOf("VISION", StringComparison.Ordinal) < 0,
                 "生成 TOML 无任何视觉痕迹");
             Check(toml.IndexOf("developer_instructions", StringComparison.Ordinal) < 0,
                 "生成 TOML 不注入 developer_instructions");
-
-            settings.SlimCli = false;
-            toml = TomlGenerator.Build(settings);
-            Check(toml.IndexOf("mcp_servers", StringComparison.Ordinal) < 0,
-                "非精简模式下完全不写 MCP 段（继承桌面端完整工具）");
         }
 
         private static void TestUnixShell()
@@ -341,6 +341,16 @@ namespace CodexCliProfileManager
 
             Check(ProviderModels.ParseModelIds("{\"data\":[]}").Count == 0, "空模型列表");
             Check(ProviderModels.ParseModelIds("").Count == 0, "空响应");
+            Check(ProviderModels.ParseModelIds("{not-json").Count == 0, "非法 JSON 返回空列表");
+
+            string nestedBody = "{\"data\":[{\"id\":\"real-model\",\"permission\":[{\"id\":\"perm-1\"}],\"meta\":{\"id\":\"meta-1\"}}]}";
+            List<string> nestedIds = ProviderModels.ParseModelIds(nestedBody);
+            Check(nestedIds.Count == 1 && nestedIds[0] == "real-model",
+                "解析 /models 响应：不误抓嵌套对象里的 id", String.Join("|", nestedIds.ToArray()));
+
+            List<string> arrayIds = ProviderModels.ParseModelIds("[{\"id\":\"arr-b\"},{\"id\":\"arr-a\"}]");
+            Check(arrayIds.Count == 2 && arrayIds[0] == "arr-a" && arrayIds[1] == "arr-b",
+                "解析 /models 响应：兼容顶层数组格式", String.Join("|", arrayIds.ToArray()));
         }
 
         /// <summary>
@@ -405,9 +415,22 @@ namespace CodexCliProfileManager
                 fetched == null ? "(null)" : String.Join("|", fetched.Models.ToArray()));
             Check(String.Join(",", reloaded.GetFetchedModelIds(" ACME ", "https://api.example.com/")) ==
                 "acme-new1,acme-new2", "主模型选项恢复当前端点的已获取列表");
+            Check(String.Join(",", reloaded.GetFetchedModelIds("acme", "https://API.EXAMPLE.COM/")) ==
+                "acme-new1,acme-new2", "主模型选项匹配 Base URL 时不区分大小写");
             Check(reloaded.GetFetchedModelIds("acme", "https://api.example.com/another").Length == 0 &&
                 reloaded.GetFetchedModelIds("other", "https://api.example.com").Length == 0,
                 "主模型选项不混用不同提供商或端点的缓存");
+
+            // 含特殊字符（花括号/方括号）的模型名在 fetched-models.v1.json 中完整往返。
+            store.SaveFetched("special", "https://special.example.com",
+                new List<string> { "model-{v1}[beta]", "plain-model" });
+            var reloadedSpecial = new ProviderStore(providersPath, catalogPath, fetchedPath);
+            reloadedSpecial.Load();
+            string[] specialModels = reloadedSpecial.GetFetchedModelIds("special", "https://SPECIAL.example.com");
+            Check(specialModels.Length == 2 && specialModels[0] == "model-{v1}[beta]" &&
+                specialModels[1] == "plain-model",
+                "fetched-models.v1.json 正确往返含花括号与方括号的模型 ID",
+                String.Join("|", specialModels));
 
             // 再次保存候选库不会冲掉已获取的列表。
             reloaded.Save();
@@ -473,7 +496,6 @@ namespace CodexCliProfileManager
                 loaded.Reasoning == settings.Reasoning &&
                 loaded.ServiceTier == settings.ServiceTier &&
                 loaded.WorkDir == settings.WorkDir &&
-                loaded.SlimCli == settings.SlimCli &&
                 loaded.NoAltScreen == settings.NoAltScreen,
                 "设置读写往返");
             Check(!loaded.SessionIsolationEnabled && loaded.SessionIsolationHome == "",
@@ -487,13 +509,14 @@ namespace CodexCliProfileManager
                 loaded.SessionIsolationHome == settings.SessionIsolationHome,
                 "会话隔离设置读写往返", loaded.SessionIsolationHome);
 
-            // 旧版视觉键残留被忽略，不影响载入。
+            // 旧版历史键（visionMode/slimCli）残留被忽略，不影响载入。
             File.WriteAllText(path,
                 "profile=" + Convert.ToBase64String(Encoding.UTF8.GetBytes("legacy")) + "\r\n" +
                 "visionMode=" + Convert.ToBase64String(Encoding.UTF8.GetBytes("1")) + "\r\n" +
-                "visionModel=" + Convert.ToBase64String(Encoding.UTF8.GetBytes("qwen")) + "\r\n",
+                "visionModel=" + Convert.ToBase64String(Encoding.UTF8.GetBytes("qwen")) + "\r\n" +
+                "slimCli=" + Convert.ToBase64String(Encoding.UTF8.GetBytes("True")) + "\r\n",
                 Encoding.UTF8);
-            Check(SettingsStore.Load(path).Profile == "legacy", "旧版视觉键被忽略且其他键正常载入");
+            Check(SettingsStore.Load(path).Profile == "legacy", "旧版历史键被忽略且其他键正常载入");
 
             // 空工作目录不覆盖默认值。
             File.WriteAllText(path,
@@ -940,6 +963,304 @@ namespace CodexCliProfileManager
                 "便携模式：数据放在程序目录的 data 子目录", portable);
             Check(installed == Path.Combine(localData, "CodexCliProfileManager"),
                 "默认模式：兼容既有 LocalAppData 数据目录", installed);
+        }
+
+        private static void TestAppVersionAndFileNameSanitization()
+        {
+            Check(AppVersion.FourPart == "1.5.0.0" && AppVersion.Semantic == "1.5.0" &&
+                AppVersion.Display == "v1.5",
+                "AppVersion 与程序集版本一致",
+                AppVersion.FourPart + " / " + AppVersion.Semantic + " / " + AppVersion.Display);
+
+            string safe = CodexModelCatalog.GetSpeedCatalogFileName("openai/gpt-6:fast", "priority");
+            Check(safe == "openai_gpt-6_fast.priority.json",
+                "加速模型目录文件名自动清理非法路径字符", safe);
+        }
+
+        private static void TestSessionCommandHomeOverride(string tempRoot)
+        {
+            string explicitHome = Path.Combine(tempRoot, "locked-session-home");
+            Directory.CreateDirectory(explicitHome);
+            string psExe = Path.Combine(Environment.SystemDirectory,
+                "WindowsPowerShell", "v1.0", "powershell.exe");
+            var settings = new AppSettings
+            {
+                CodexPath = psExe,
+                WorkDir = tempRoot,
+                SessionIsolationEnabled = false,
+                UnixShellEnabled = false
+            };
+            SessionCommandResult result = CodexLauncher.RunSessionCommand(
+                settings, Path.Combine(tempRoot, "models.json"), explicitHome,
+                new[] { "-NoProfile", "-Command",
+                    "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; [Console]::Out.Write($env:CODEX_HOME)" });
+            Check(result.ExitCode == 0 &&
+                String.Equals(result.Output.Trim(), Path.GetFullPath(explicitHome), StringComparison.OrdinalIgnoreCase),
+                "RunSessionCommand 显式传入 home 时强制锁定子进程 CODEX_HOME",
+                result.Output);
+        }
+
+        private static void TestCancellationSupport(string tempRoot)
+        {
+            using (var cts = new CancellationTokenSource())
+            {
+                cts.Cancel();
+                bool fetchCanceled = false;
+                try
+                {
+                    ProviderModels.FetchModelIds("https://api.example.com", "sk-test", 5000, cts.Token, null);
+                }
+                catch (OperationCanceledException)
+                {
+                    fetchCanceled = true;
+                }
+                Check(fetchCanceled, "FetchModelIds：已取消的令牌立即抛出 OperationCanceledException");
+            }
+
+            // 验证运行中子进程收到取消信号后立即中止，不等脚本睡满 20 秒。
+            string psExe = Path.Combine(Environment.SystemDirectory,
+                "WindowsPowerShell", "v1.0", "powershell.exe");
+            var settings = new AppSettings
+            {
+                CodexPath = psExe,
+                WorkDir = tempRoot,
+                SessionIsolationEnabled = false,
+                UnixShellEnabled = false
+            };
+            using (var cts = new CancellationTokenSource(350))
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                bool cmdCanceled = false;
+                try
+                {
+                    CodexLauncher.RunSessionCommand(settings, Path.Combine(tempRoot, "models.json"),
+                        null, new[] { "-NoProfile", "-Command", "Start-Sleep -Seconds 20" }, cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    cmdCanceled = true;
+                }
+                sw.Stop();
+                Check(cmdCanceled && sw.ElapsedMilliseconds < 5000,
+                    "RunSessionCommand：取消令牌可秒级终止阻塞子进程",
+                    sw.ElapsedMilliseconds + "ms");
+            }
+        }
+
+        private static void TestReasoningLogicAndMainModelJson(string tempRoot)
+        {
+            try
+            {
+                // 1. 推理强度与速度的就近自动匹配逻辑。
+                string[] gpt51Levels = CodexModelCatalog.GetAvailableReasoningLevels("gpt-5.1");
+                Check(CodexModelCatalog.ResolveClosestReasoning("xhigh", gpt51Levels) == "high",
+                    "推理就近匹配：xhigh 切到 gpt-5.1 自动降档为 high");
+                string[] solLevels = CodexModelCatalog.GetAvailableReasoningLevels("gpt-6.2-sol");
+                Check(CodexModelCatalog.ResolveClosestReasoning("none", solLevels) == "low",
+                    "推理就近匹配：none 切到不支持 none 的 gpt-6.2-sol 自动升档为 low");
+                string[] proLevels = CodexModelCatalog.GetAvailableReasoningLevels("gpt-5-pro");
+                Check(CodexModelCatalog.ResolveClosestReasoning("medium", proLevels) == "high",
+                    "推理就近匹配：medium 切到仅支持 high 的 gpt-5-pro 自动匹配为 high");
+                Check(CodexModelCatalog.ResolveClosestReasoning("", solLevels) == "",
+                    "推理就近匹配：空值保持使用模型默认");
+
+                Check(CodexModelCatalog.ResolveClosestSpeed("ultrafast",
+                    CodexModelCatalog.GetAvailableSpeedTiers("gpt-6-luna")) == "priority",
+                    "速度就近匹配：不支持 ultrafast 时优先降档为 priority");
+                Check(CodexModelCatalog.ResolveClosestSpeed("ultrafast",
+                    CodexModelCatalog.GetAvailableSpeedTiers("gpt-5.4")) == "auto",
+                    "速度就近匹配：无加速档位时回退为 auto");
+
+                // 2. 未收录第三方模型允许选择标准推理档位，同时仍拒绝未声明的非法档位。
+                var thirdParty = new AppSettings { Model = "deepseek-v4-flash", Reasoning = "high" };
+                string thirdPartyToml = TomlGenerator.Build(thirdParty);
+                Check(thirdPartyToml.Contains("model_reasoning_effort = \"high\""),
+                    "未收录/第三方模型允许选择标准推理档位并写入 TOML");
+                thirdParty.Reasoning = "ultra";
+                TryExpectFailure(delegate { TomlGenerator.Build(thirdParty); },
+                    "未收录模型仍拒绝未在自定义列表中声明的非法档位");
+
+                // 3. MainModelJson 导出默认隐藏明文 api_key，勾选才包含。
+                var baseSettings = new AppSettings
+                {
+                    Profile = "dev-json",
+                    ProviderModeIndex = 0,
+                    ProviderId = "zayu_api",
+                    ProviderName = "Zayu",
+                    Model = "gpt-6.2-sol",
+                    BaseUrl = "https://api.example.com",
+                    MainKeyEnv = "MY_KEY",
+                    MainApiKey = "sk-secret-value",
+                    Reasoning = "xhigh",
+                    ServiceTier = "ultrafast",
+                    SupportsWebSockets = true,
+                    LaunchPermissions = CodexPermissions.AutoReview
+                };
+                string redactedJson = MainModelJson.Export(baseSettings, new CustomDropdownOptions(), false);
+                Check(!redactedJson.Contains("sk-secret-value") && !redactedJson.Contains("\"api_key\""),
+                    "MainModelJson 导出默认不包含明文 api_key");
+                string withKeyJson = MainModelJson.Export(baseSettings, new CustomDropdownOptions(), true);
+                Check(withKeyJson.Contains("\"api_key\": \"sk-secret-value\""),
+                    "MainModelJson 开启包含密钥时正确导出 api_key");
+
+                // 4. 增量 JSON 映射：只更新出现的字段，省略 api_key 时保留原密钥。
+                string partialJson = "{\"model\":\"gpt-6-luna\",\"reasoning\":\"high\",\"launch_permissions\":\"read-only\"}";
+                MainModelJsonApplyResult partial = MainModelJson.Apply(
+                    partialJson, baseSettings, new CustomDropdownOptions());
+                Check(partial.UpdatedFieldCount == 3 &&
+                    partial.Settings.Model == "gpt-6-luna" &&
+                    partial.Settings.Reasoning == "high" &&
+                    partial.Settings.LaunchPermissions == CodexPermissions.ReadOnly &&
+                    partial.Settings.MainApiKey == "sk-secret-value" &&
+                    partial.Settings.BaseUrl == "https://api.example.com",
+                    "MainModelJson 增量应用仅覆盖指定字段并保留原 API Key");
+
+                // 5. 通过 JSON 定义下拉选项与自定义模型能力（含特殊字符模型名 / 与 :），并持久化往返。
+                string customJson = "{" +
+                    "\"model\":\"openai/gpt-6.3:preview\"," +
+                    "\"reasoning\":\"deep_think\"," +
+                    "\"service_tier\":\"priority\"," +
+                    "\"options\":{" +
+                    "  \"models\":[\"openai/gpt-6.3:preview\",\"custom-fast-1\"]," +
+                    "  \"reasoning_levels\":[\"low\",\"high\",\"deep_think\"]," +
+                    "  \"speed_tiers\":[\"auto\",\"priority\"]," +
+                    "  \"model_capabilities\":{" +
+                    "    \"openai/gpt-6.3:preview\":{\"default_reasoning\":\"high\",\"reasoning\":[\"low\",\"high\",\"deep_think\"],\"speed_tiers\":[\"priority\"]}" +
+                    "  }" +
+                    "}}";
+                MainModelJsonApplyResult appliedCustom = MainModelJson.Apply(
+                    customJson, baseSettings, new CustomDropdownOptions());
+                string optionsPath = Path.Combine(tempRoot, MainModelJson.CustomOptionsFileName);
+                MainModelJson.SaveCustomOptions(optionsPath, appliedCustom.Options);
+                string loadError;
+                CustomDropdownOptions reloadedOptions = MainModelJson.LoadCustomOptions(optionsPath, out loadError);
+                Check(loadError == null, "custom-options.v1.json 读写无错", loadError);
+
+                CodexModelCatalog.SetCustomOptions(reloadedOptions);
+                CodexModelCatalog customModel = CodexModelCatalog.Find("openai/gpt-6.3:preview");
+                Check(customModel != null && customModel.DefaultReasoning == "high" &&
+                    String.Join(",", customModel.ReasoningLevels) == "low,high,deep_think" &&
+                    String.Join(",", customModel.SpeedTiers) == "priority",
+                    "JSON 自定义 model_capabilities（含 / 与 :）生效并往返一致");
+
+                string[] mergedModels = CodexModelCatalog.MergeCustomModels(new[] { "fetched-a" });
+                Check(Array.IndexOf(mergedModels, "openai/gpt-6.3:preview") >= 0 &&
+                    Array.IndexOf(mergedModels, "custom-fast-1") >= 0 &&
+                    Array.IndexOf(mergedModels, "fetched-a") >= 0,
+                    "自定义模型列表与服务端拉取列表合并去重");
+
+                string customModelToml = TomlGenerator.Build(appliedCustom.Settings, Path.Combine(tempRoot, "cat.json"));
+                Check(customModelToml.Contains("model_reasoning_effort = \"deep_think\"") &&
+                    customModelToml.Contains("service_tier = \"priority\""),
+                    "自定义模型及其私有推理档位通过校验并写入 TOML");
+
+                // 6. 格式化与错误拦截。
+                string formatted = MainModelJson.FormatJson("{\"model\":\"a\",\"options\":{\"models\":[\"x\",\"y\"]}}");
+                Check(formatted.Contains("\n") && formatted.Contains("\"model\": \"a\""),
+                    "MainModelJson.FormatJson 正确美化 JSON");
+                TryExpectFailure(delegate
+                {
+                    MainModelJson.Apply("{\"unknown_key\":\"x\"}", baseSettings, new CustomDropdownOptions());
+                }, "MainModelJson 拒绝未识别的顶层字段");
+                TryExpectFailure(delegate
+                {
+                    MainModelJson.Apply("{\"launch_permissions\":\"god-mode\"}", baseSettings, new CustomDropdownOptions());
+                }, "MainModelJson 拒绝非法 launch_permissions");
+            }
+            finally
+            {
+                CodexModelCatalog.SetCustomOptions(new CustomDropdownOptions());
+            }
+        }
+
+        private static void TestAppUpdater(string tempRoot)
+        {
+            Version v140 = null, v150 = null, v141 = null, bad = null;
+            Check(AppUpdater.TryParseReleaseVersion("v1.4.0", out v140) &&
+                AppUpdater.TryParseReleaseVersion("v1.5.0", out v150) &&
+                AppUpdater.TryParseReleaseVersion("1.4.1", out v141) &&
+                !AppUpdater.TryParseReleaseVersion("not-a-version", out bad),
+                "AppUpdater：语义化版本标签解析");
+            Check(AppUpdater.IsNewerVersion(v150, v140) &&
+                AppUpdater.IsNewerVersion(v141, v140) &&
+                !AppUpdater.IsNewerVersion(v140, v140) &&
+                !AppUpdater.IsNewerVersion(v140, v150),
+                "AppUpdater：版本高低比较准确");
+
+            string releaseJson = "{" +
+                "\"tag_name\":\"v1.5.0\"," +
+                "\"html_url\":\"https://github.com/keylight-leo86/Codex-Cli-Profiles/releases/tag/v1.5.0\"," +
+                "\"body\":\"- 新增功能 A\\n- 修复问题 B\"," +
+                "\"assets\":[" +
+                "  {\"name\":\"source.zip\",\"browser_download_url\":\"https://example.com/source.zip\"}," +
+                "  {\"name\":\"Codex-Cli-Profiles-v1.5.0-windows.zip\",\"browser_download_url\":\"https://example.com/win.zip\"}," +
+                "  {\"name\":\"Codex-Cli-Profiles-v1.5.0-windows.zip.sha256\",\"browser_download_url\":\"https://example.com/win.zip.sha256\"}" +
+                "]}";
+            ReleaseInfo parsed = AppUpdater.ParseLatestReleaseJson(releaseJson);
+            Check(parsed != null && parsed.DisplayTag == "v1.5.0" &&
+                parsed.AssetName == "Codex-Cli-Profiles-v1.5.0-windows.zip" &&
+                parsed.AssetDownloadUrl == "https://example.com/win.zip" &&
+                parsed.ChecksumDownloadUrl == "https://example.com/win.zip.sha256" &&
+                parsed.ReleaseNotes.Contains("新增功能 A"),
+                "AppUpdater：解析 GitHub Release JSON 并优先匹配 windows.zip 与 sha256");
+
+            string updateDir = Path.Combine(tempRoot, "updater");
+            Directory.CreateDirectory(updateDir);
+            string sampleFile = Path.Combine(updateDir, "sample.bin");
+            byte[] payload = new byte[2048];
+            payload[0] = 0x4D; // 'M'
+            payload[1] = 0x5A; // 'Z'
+            for (int i = 2; i < payload.Length; i++) payload[i] = (byte)(i % 251);
+            File.WriteAllBytes(sampleFile, payload);
+            string computedHash = AppUpdater.ComputeFileSha256(sampleFile);
+            Check(computedHash.Length == 64 &&
+                AppUpdater.ParseSha256Text(computedHash.ToUpperInvariant() + "  Codex-Cli-Profiles-v1.5.0-windows.zip") == computedHash,
+                "AppUpdater：SHA256 计算与校验文件解析一致");
+
+            // Zip 解压与 PE 头验证。
+            string zipSource = Path.Combine(updateDir, "zip-src");
+            Directory.CreateDirectory(zipSource);
+            File.WriteAllBytes(Path.Combine(zipSource, AppUpdater.ExecutableFileName), payload);
+            string zipFile = Path.Combine(updateDir, "pkg.zip");
+            ZipFile.CreateFromDirectory(zipSource, zipFile);
+            string extractedExe = AppUpdater.ExtractExecutableFromZip(zipFile, Path.Combine(updateDir, "zip-out"));
+            Check(File.Exists(extractedExe) && new FileInfo(extractedExe).Length == payload.Length,
+                "AppUpdater：从更新压缩包提取并校验有效 PE 可执行文件");
+
+            string badZipSource = Path.Combine(updateDir, "bad-zip-src");
+            Directory.CreateDirectory(badZipSource);
+            File.WriteAllText(Path.Combine(badZipSource, AppUpdater.ExecutableFileName), new string('x', 2048));
+            string badZip = Path.Combine(updateDir, "bad.zip");
+            ZipFile.CreateFromDirectory(badZipSource, badZip);
+            TryExpectFailure(delegate
+            {
+                AppUpdater.ExtractExecutableFromZip(badZip, Path.Combine(updateDir, "bad-zip-out"));
+            }, "AppUpdater：拒绝非 MZ 头的损坏/伪造可执行文件");
+
+            // 原地安全替换（.old 备份）与启动清理。
+            string currentExe = Path.Combine(updateDir, "CodexCliProfileManager.exe");
+            File.WriteAllText(currentExe, "OLD-BINARY", Encoding.ASCII);
+            AppUpdater.ReplaceExecutableInPlace(currentExe, extractedExe);
+            Check(new FileInfo(currentExe).Length == payload.Length &&
+                File.Exists(currentExe + ".old") &&
+                File.ReadAllText(currentExe + ".old", Encoding.ASCII) == "OLD-BINARY",
+                "AppUpdater：原地安全替换生成 .old 备份并写入新版文件");
+            AppUpdater.CleanupOldBinary(currentExe);
+            Check(!File.Exists(currentExe + ".old"), "AppUpdater：启动清理静默删除残留 .old 文件");
+
+            // 源码目录识别、可写检测与超时错误分类。
+            string fakeRepo = Path.Combine(updateDir, "repo");
+            Directory.CreateDirectory(Path.Combine(fakeRepo, "src"));
+            File.WriteAllText(Path.Combine(fakeRepo, "build.ps1"), "# build");
+            Check(AppUpdater.IsSourceRepositoryDirectory(fakeRepo) &&
+                !AppUpdater.IsSourceRepositoryDirectory(updateDir) &&
+                AppUpdater.CanWriteToDirectory(updateDir),
+                "AppUpdater：正确区分源码目录与普通可写目录");
+
+            UpdateNetworkException timeoutEx = AppUpdater.TranslateWebException(
+                new WebException("timed out", WebExceptionStatus.Timeout));
+            Check(timeoutEx.Kind == UpdateErrorKind.Timeout,
+                "AppUpdater：超时异常映射为 Timeout 类型");
         }
 
         private static void TryExpectFailure(Action action, string name)

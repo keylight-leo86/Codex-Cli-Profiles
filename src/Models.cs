@@ -40,7 +40,6 @@ namespace CodexCliProfileManager
         public string LaunchArgs = "";
         public CodexPermissions LaunchPermissions = CodexPermissions.Inherit;
         public bool NoAltScreen = true;
-        public bool SlimCli = false;
         public bool UnixShellEnabled = false;   // Unix 执行环境（Git Bash）
         public string BashPath = "";            // 留空时自动检测
         public bool SessionIsolationEnabled = false;  // 彻底会话隔离（独立 CODEX_HOME）
@@ -99,6 +98,5 @@ namespace CodexCliProfileManager
         public string ProviderName = "";
         public string BaseUrl = "";
         public string EnvKey = "";
-        public bool SlimFeatures = false;
     }
 }

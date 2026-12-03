@@ -1,0 +1,1047 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Text;
+using System.Windows.Forms;
+
+namespace CodexCliProfileManager
+{
+    internal sealed partial class MainForm
+    {
+        // ---------- 主模型页 ----------
+
+        private TabPage BuildMainModelTab()
+        {
+            var page = MakePage("主模型");
+            var form = MakeFormTable();
+
+            AddSection(form, "CLI Profile", 0);
+            txtProfile = MakeTextBox("cli-managed");
+            txtProfile.TextChanged += delegate
+            {
+                UpdateProfilePathLabel();
+                OnMainModelFieldChanged();
+            };
+            AddRow(form, "Profile 名称", txtProfile,
+                "独立保存为 <名称>.config.toml，不会修改 Codex 桌面端全局配置。", 1);
+
+            lblProfilePath = new Label();
+            lblProfilePath.ForeColor = Muted;
+            lblProfilePath.AutoSize = false;
+            lblProfilePath.AutoEllipsis = true;
+            lblProfilePath.Dock = DockStyle.Fill;
+            lblProfilePath.Padding = new Padding(3, 0, 0, 0);
+            form.RowCount = 3;
+            form.RowStyles.Add(new RowStyle(SizeType.Absolute, 20F));
+            form.Controls.Add(lblProfilePath, 1, 2);
+
+            AddSection(form, "模型与提供商", 3);
+            cmbSavedProvider = new ComboBox();
+            cmbSavedProvider.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbSavedProvider.SelectedIndexChanged += delegate { SavedProviderChanged(); };
+            var btnSaveProvider = MakeButton("保存 API/模型", AccentSurface, Accent, 108);
+            btnSaveProvider.Click += delegate { SaveCurrentProviderPreset(); };
+            var btnDeleteProvider = MakeButton("删除", NeutralSurface, WarningInk, 68);
+            btnDeleteProvider.Click += delegate { DeleteSelectedProviderPreset(); };
+            AddRow(form, "候选 API/模型",
+                MakeInlineFieldRow(cmbSavedProvider, btnSaveProvider, btnDeleteProvider),
+                "将常用的第三方接口、模型与加密 Key 存为模板，方便一键切换。", 4);
+
+            cmbProviderMode = new ComboBox();
+            cmbProviderMode.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbProviderMode.Items.Add("自定义 OpenAI 兼容接口");
+            cmbProviderMode.Items.Add("OpenAI 内置提供商");
+            cmbProviderMode.SelectedIndex = 0;
+            cmbProviderMode.SelectedIndexChanged += delegate
+            {
+                if (!refreshingProviders && cmbProviderMode.SelectedIndex != 0 &&
+                    cmbSavedProvider != null && cmbSavedProvider.SelectedIndex > 0)
+                    cmbSavedProvider.SelectedIndex = 0;
+                UpdateEnabledState();
+                RefreshModelChoices();
+                OnMainModelFieldChanged();
+            };
+            AddRow(form, "提供商模式", cmbProviderMode,
+                "使用官方登录选「OpenAI 内置提供商」；接入中转站或第三方服务选「自定义 OpenAI 兼容接口」。", 5);
+
+            cmbModel = new ComboBox
+            {
+                AccessibleName = "主模型 ID",
+                DropDownStyle = ComboBoxStyle.DropDown,
+                MaxDropDownItems = 14,
+                Text = "deepseek-v4-flash"
+            };
+            AddRow(form, "主模型 ID", cmbModel,
+                "可下拉选择或直接输入；第三方接口可点左下角「获取模型列表」，也可在下方 JSON 面板自定义常用模型列表。", 6);
+
+            txtBaseUrl = MakeTextBox("https://api.deepseek.com");
+            txtBaseUrl.TextChanged += delegate
+            {
+                RefreshModelChoices();
+                OnMainModelFieldChanged();
+            };
+            AddRow(form, "API Base URL", txtBaseUrl,
+                "需兼容 OpenAI Responses API；填服务商给出的根地址或以 /v1 结尾的地址。", 7);
+
+            var apiKeyPanel = new TableLayoutPanel();
+            apiKeyPanel.ColumnCount = 2;
+            apiKeyPanel.RowCount = 1;
+            apiKeyPanel.Dock = DockStyle.Top;
+            apiKeyPanel.Height = 30;
+            apiKeyPanel.MinimumSize = new Size(0, 30);
+            apiKeyPanel.MaximumSize = new Size(0, 30);
+            apiKeyPanel.Margin = new Padding(0, 1, 0, 1);
+            apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86F));
+            apiKeyPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            txtMainApiKey = MakeTextBox("");
+            txtMainApiKey.Dock = DockStyle.None;
+            txtMainApiKey.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            txtMainApiKey.Margin = new Padding(3, 3, 6, 3);
+            txtMainApiKey.UseSystemPasswordChar = true;
+            txtMainApiKey.TextChanged += delegate
+            {
+                if (chkJsonIncludeApiKey != null && chkJsonIncludeApiKey.Checked)
+                    OnMainModelFieldChanged();
+            };
+            chkShowMainApiKey = new CheckBox();
+            chkShowMainApiKey.Text = "显示 Key";
+            chkShowMainApiKey.AutoSize = true;
+            chkShowMainApiKey.Anchor = AnchorStyles.Left;
+            chkShowMainApiKey.Margin = new Padding(4, 3, 0, 0);
+            chkShowMainApiKey.CheckedChanged += delegate
+            {
+                txtMainApiKey.UseSystemPasswordChar = !chkShowMainApiKey.Checked;
+            };
+            apiKeyPanel.Controls.Add(txtMainApiKey, 0, 0);
+            apiKeyPanel.Controls.Add(chkShowMainApiKey, 1, 0);
+            AddRow(form, "API Key", apiKeyPanel,
+                "仅按当前 Windows 账户 DPAPI 加密存本地，绝不写入 TOML；换电脑或系统账号需重填。", 8);
+
+            txtMainKeyEnv = MakeTextBox("DEEPSEEK_API_KEY");
+            txtMainKeyEnv.TextChanged += delegate { OnMainModelFieldChanged(); };
+            AddRow(form, "密钥环境变量", txtMainKeyEnv,
+                "可选：填写系统已有环境变量名（此时上方 API Key 可留空）；两者都填时优先使用上方 Key。", 9);
+
+            txtProviderId = MakeTextBox("cli_provider");
+            txtProviderId.TextChanged += delegate
+            {
+                RefreshModelChoices();
+                OnMainModelFieldChanged();
+            };
+            AddRow(form, "提供商 ID", txtProviderId,
+                "写入 TOML 配置段的英文标识（字母、数字、下划线或连字符）；同一 ID 下不同模型共用 URL 与 Key。", 10);
+
+            txtProviderName = MakeTextBox("DeepSeek API");
+            txtProviderName.TextChanged += delegate { OnMainModelFieldChanged(); };
+            AddRow(form, "显示名称", txtProviderName,
+                "仅用于候选列表与配置展示，方便自己区分不同服务商。", 11);
+
+            AddSection(form, "推理、速度与传输", 12);
+            cmbReasoning = new ComboBox();
+            cmbReasoning.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbReasoning.AccessibleName = "推理强度";
+            cmbReasoning.SelectedIndexChanged += delegate
+            {
+                if (!refreshingModelOptions)
+                {
+                    preferredReasoning = SelectedValue(cmbReasoning);
+                    OnMainModelFieldChanged();
+                }
+            };
+            AddRow(form, "推理强度", cmbReasoning,
+                "已知型号按官方能力过滤，未收录/第三方型号提供通用档位；切换型号不兼容时会自动就近匹配，不会留空报错。", 13);
+
+            cmbServiceTier = new ComboBox();
+            cmbServiceTier.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbServiceTier.AccessibleName = "响应速度";
+            cmbServiceTier.SelectedIndexChanged += delegate
+            {
+                if (!refreshingModelOptions)
+                {
+                    preferredSpeed = SelectedValue(cmbServiceTier);
+                    OnMainModelFieldChanged();
+                }
+            };
+            AddRow(form, "响应速度", cmbServiceTier,
+                "仅部分型号支持：弹性更省费用，快速/极速响应更快但单价通常更高；普通接口选「自动」。", 14);
+
+            chkSupportsWebSockets = new CheckBox
+            {
+                Text = "启用 Responses WebSocket（仅第三方接口支持时勾选）",
+                AutoSize = true
+            };
+            chkSupportsWebSockets.CheckedChanged += delegate { OnMainModelFieldChanged(); };
+            AddRow(form, "第三方传输", chkSupportsWebSockets,
+                "通过长连接复用传输，可缓解部分接口的工具历史报错；普通 HTTP 中转站开启后会连接失败，请保持关闭。", 15);
+
+            cmbModel.TextChanged += delegate
+            {
+                if (!refreshingModelChoices)
+                {
+                    RefreshModelOptions();
+                    OnMainModelFieldChanged();
+                }
+            };
+            RefreshModelOptions();
+
+            BuildDeveloperConfigPanel(form, 16);
+
+            page.Controls.Add(WrapScrollable(form));
+            page.Controls.Add(BuildPermissionsPanel());
+            return page;
+        }
+
+        // ---------- 可折叠开发者 JSON / TOML 面板（参考 CC-Switch） ----------
+
+        private void BuildDeveloperConfigPanel(TableLayoutPanel form, int startRow)
+        {
+            btnToggleDevPanel = MakeButton("▸ 高级：开发者 JSON 配置与 TOML 预览", AccentSurface, Accent, 286);
+            btnToggleDevPanel.Height = 30;
+            btnToggleDevPanel.Margin = new Padding(2, 10, 2, 4);
+            btnToggleDevPanel.Click += delegate
+            {
+                devConfigPanel.Visible = !devConfigPanel.Visible;
+                btnToggleDevPanel.Text = devConfigPanel.Visible
+                    ? "▾ 收起开发者 JSON 配置与 TOML 预览"
+                    : "▸ 高级：开发者 JSON 配置与 TOML 预览";
+                if (devConfigPanel.Visible)
+                    SyncDeveloperPanelFromForm(!jsonEditorDirty);
+            };
+            AddFullRow(form, btnToggleDevPanel, startRow);
+
+            devConfigPanel = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                BackColor = Canvas,
+                Padding = new Padding(12, 10, 12, 12),
+                Margin = new Padding(2, 2, 2, 8),
+                Visible = false
+            };
+
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 2,
+                BackColor = Canvas,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            // 顶部模式切换栏（JSON 配置 / TOML 预览）
+            var modeBar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = false,
+                Margin = new Padding(0, 0, 0, 8),
+                Padding = Padding.Empty
+            };
+            btnDevTabJson = MakeButton("JSON 配置（双向编辑 + 自定义选项）", Accent, Color.White, 232);
+            btnDevTabJson.Height = 28;
+            btnDevTabJson.Margin = new Padding(0, 0, 8, 0);
+            btnDevTabJson.Click += delegate { SwitchDeveloperView(true); };
+
+            btnDevTabToml = MakeButton("Profile TOML（实时预览）", Color.White, Muted, 174);
+            btnDevTabToml.Height = 28;
+            btnDevTabToml.Margin = Padding.Empty;
+            btnDevTabToml.Click += delegate { SwitchDeveloperView(false); };
+
+            modeBar.Controls.Add(btnDevTabJson);
+            modeBar.Controls.Add(btnDevTabToml);
+            stack.Controls.Add(modeBar, 0, 0);
+
+            // 视图容器（两个视图互斥显示）
+            var viewHost = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                BackColor = Canvas,
+                Margin = Padding.Empty
+            };
+            devJsonView = BuildDeveloperJsonView();
+            devTomlView = BuildDeveloperTomlView();
+            devTomlView.Visible = false;
+            viewHost.Controls.Add(devTomlView);
+            viewHost.Controls.Add(devJsonView);
+            stack.Controls.Add(viewHost, 0, 1);
+
+            devConfigPanel.Controls.Add(stack);
+            AddFullRow(form, devConfigPanel, startRow + 1);
+            SwitchDeveloperView(true);
+        }
+
+        private Panel BuildDeveloperJsonView()
+        {
+            var container = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 4,
+                BackColor = Canvas,
+                Margin = Padding.Empty
+            };
+            container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            var hint = new Label
+            {
+                Text = "实时映射主模型字段，也可通过 options 自定义下拉候选项（models / reasoning_levels / speed_tiers / model_capabilities）。支持增量修改；未包含 api_key 时保留当前密钥。",
+                AutoSize = true,
+                ForeColor = Muted,
+                Margin = new Padding(0, 0, 0, 6),
+                Tag = "adaptive-full"
+            };
+            container.Controls.Add(hint, 0, 0);
+
+            var tools = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 6),
+                Padding = Padding.Empty
+            };
+            var btnApplyJson = MakeButton("应用到主模型", Accent, Color.White, 106);
+            btnApplyJson.Height = 28;
+            btnApplyJson.Margin = new Padding(0, 0, 6, 4);
+            btnApplyJson.Click += delegate { ApplyDeveloperJsonToForm(); };
+
+            var btnFormatJson = MakeButton("格式化", AccentSurface, Accent, 70);
+            btnFormatJson.Height = 28;
+            btnFormatJson.Margin = new Padding(0, 0, 6, 4);
+            btnFormatJson.Click += delegate { FormatDeveloperJson(); };
+
+            var btnRefreshJson = MakeButton("从表单刷新", Color.White, Ink, 88);
+            btnRefreshJson.Height = 28;
+            btnRefreshJson.Margin = new Padding(0, 0, 6, 4);
+            btnRefreshJson.Click += delegate
+            {
+                jsonEditorDirty = false;
+                SyncDeveloperPanelFromForm(true);
+                SetJsonFeedback("已从当前表单重新生成 JSON。", false);
+            };
+
+            var btnCopyJson = MakeButton("复制", Color.White, Ink, 56);
+            btnCopyJson.Height = 28;
+            btnCopyJson.Margin = new Padding(0, 0, 6, 4);
+            btnCopyJson.Click += delegate { CopyCodeText(txtModelJson.CodeText, "已复制 JSON 配置到剪贴板。"); };
+
+            var btnImportJson = MakeButton("导入…", Color.White, Ink, 64);
+            btnImportJson.Height = 28;
+            btnImportJson.Margin = new Padding(0, 0, 6, 4);
+            btnImportJson.Click += delegate { ImportDeveloperJsonFile(); };
+
+            var btnExportJson = MakeButton("导出…", Color.White, Ink, 64);
+            btnExportJson.Height = 28;
+            btnExportJson.Margin = new Padding(0, 0, 6, 4);
+            btnExportJson.Click += delegate { ExportDeveloperJsonFile(); };
+
+            var btnResetOptions = MakeButton("重置选项", Color.White, WarningInk, 78);
+            btnResetOptions.Height = 28;
+            btnResetOptions.Margin = new Padding(0, 0, 10, 4);
+            btnResetOptions.Click += delegate { ResetCustomDropdownOptions(); };
+
+            chkJsonIncludeApiKey = new CheckBox
+            {
+                Text = "包含明文 API Key",
+                AutoSize = true,
+                Checked = false,
+                Margin = new Padding(2, 5, 0, 0),
+                ForeColor = Muted
+            };
+            chkJsonIncludeApiKey.CheckedChanged += delegate
+            {
+                if (!jsonEditorDirty) SyncDeveloperPanelFromForm(true);
+            };
+
+            tools.Controls.Add(btnApplyJson);
+            tools.Controls.Add(btnFormatJson);
+            tools.Controls.Add(btnRefreshJson);
+            tools.Controls.Add(btnCopyJson);
+            tools.Controls.Add(btnImportJson);
+            tools.Controls.Add(btnExportJson);
+            tools.Controls.Add(btnResetOptions);
+            tools.Controls.Add(chkJsonIncludeApiKey);
+            container.Controls.Add(tools, 0, 1);
+
+            txtModelJson = new CodeEditorBox();
+            txtModelJson.Dock = DockStyle.Top;
+            txtModelJson.Height = 260;
+            txtModelJson.Margin = new Padding(0, 0, 0, 6);
+            txtModelJson.CodeTextChanged += delegate
+            {
+                if (!syncingDeveloperPanel)
+                {
+                    jsonEditorDirty = true;
+                    SetJsonFeedback("已修改 JSON（尚未应用到主模型表单；点击「应用到主模型」生效）。", false);
+                }
+            };
+            container.Controls.Add(txtModelJson, 0, 2);
+
+            lblJsonFeedback = new Label
+            {
+                Text = "提示：点击「应用到主模型」即可把改动同步回表单，自定义 options 会自动持久化保存。",
+                AutoSize = true,
+                ForeColor = Muted,
+                Margin = Padding.Empty,
+                Tag = "adaptive-full"
+            };
+            container.Controls.Add(lblJsonFeedback, 0, 3);
+            return container;
+        }
+
+        private Panel BuildDeveloperTomlView()
+        {
+            var container = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 1,
+                RowCount = 3,
+                BackColor = Canvas,
+                Margin = Padding.Empty
+            };
+            container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+
+            var hint = new Label
+            {
+                Text = "只读预览：实时展示当前配置保存后写入 <Profile>.config.toml 的内容（绝不包含明文 API Key）。",
+                AutoSize = true,
+                ForeColor = Muted,
+                Margin = new Padding(0, 0, 0, 6),
+                Tag = "adaptive-full"
+            };
+            container.Controls.Add(hint, 0, 0);
+
+            var tools = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 6),
+                Padding = Padding.Empty
+            };
+            var btnRefreshToml = MakeButton("刷新预览", Color.White, Ink, 82);
+            btnRefreshToml.Height = 28;
+            btnRefreshToml.Margin = new Padding(0, 0, 6, 4);
+            btnRefreshToml.Click += delegate { RefreshTomlPreview(); };
+
+            var btnCopyToml = MakeButton("复制 TOML", AccentSurface, Accent, 88);
+            btnCopyToml.Height = 28;
+            btnCopyToml.Margin = new Padding(0, 0, 6, 4);
+            btnCopyToml.Click += delegate { CopyCodeText(txtTomlPreview.CodeText, "已复制 Profile TOML 到剪贴板。"); };
+
+            tools.Controls.Add(btnRefreshToml);
+            tools.Controls.Add(btnCopyToml);
+            container.Controls.Add(tools, 0, 1);
+
+            txtTomlPreview = new CodeEditorBox();
+            txtTomlPreview.Dock = DockStyle.Top;
+            txtTomlPreview.Height = 260;
+            txtTomlPreview.ReadOnly = true;
+            container.Controls.Add(txtTomlPreview, 0, 2);
+            return container;
+        }
+
+        private void SwitchDeveloperView(bool showJson)
+        {
+            if (devJsonView == null || devTomlView == null) return;
+            ScrollableControl scrollHost = FindScrollHost(devConfigPanel);
+            Point savedScroll = scrollHost == null
+                ? Point.Empty
+                : new Point(-scrollHost.AutoScrollPosition.X, -scrollHost.AutoScrollPosition.Y);
+
+            if (scrollHost != null) scrollHost.SuspendLayout();
+            devConfigPanel.SuspendLayout();
+            try
+            {
+                // 先显示目标视图再隐藏旧视图，避免容器瞬时塌陷导致滚动条被截断上移。
+                if (showJson)
+                {
+                    devJsonView.Visible = true;
+                    devTomlView.Visible = false;
+                }
+                else
+                {
+                    devTomlView.Visible = true;
+                    devJsonView.Visible = false;
+                }
+
+                btnDevTabJson.BackColor = showJson ? Accent : Color.White;
+                btnDevTabJson.ForeColor = showJson ? Color.White : Muted;
+                btnDevTabJson.FlatAppearance.MouseOverBackColor = ControlPaint.Light(btnDevTabJson.BackColor, 0.20F);
+                btnDevTabToml.BackColor = showJson ? Color.White : Accent;
+                btnDevTabToml.ForeColor = showJson ? Muted : Color.White;
+                btnDevTabToml.FlatAppearance.MouseOverBackColor = ControlPaint.Light(btnDevTabToml.BackColor, 0.20F);
+
+                if (showJson) SyncDeveloperPanelFromForm(!jsonEditorDirty);
+                else RefreshTomlPreview();
+            }
+            finally
+            {
+                devConfigPanel.ResumeLayout(true);
+                if (scrollHost != null)
+                {
+                    scrollHost.ResumeLayout(true);
+                    scrollHost.AutoScrollPosition = savedScroll;
+                }
+            }
+        }
+
+        private static ScrollableControl FindScrollHost(Control control)
+        {
+            Control current = control == null ? null : control.Parent;
+            while (current != null)
+            {
+                var scrollable = current as ScrollableControl;
+                if (scrollable != null && scrollable.AutoScroll) return scrollable;
+                current = current.Parent;
+            }
+            return null;
+        }
+
+        private void OnMainModelFieldChanged()
+        {
+            if (syncingDeveloperPanel || devConfigPanel == null || !devConfigPanel.Visible) return;
+            SyncDeveloperPanelFromForm(!jsonEditorDirty);
+        }
+
+        private void SyncDeveloperPanelFromForm(bool updateJsonEditor)
+        {
+            if (txtModelJson == null || txtTomlPreview == null) return;
+            if (devConfigPanel == null || !devConfigPanel.Visible) return;
+
+            syncingDeveloperPanel = true;
+            try
+            {
+                if (updateJsonEditor)
+                {
+                    bool includeKey = chkJsonIncludeApiKey != null && chkJsonIncludeApiKey.Checked;
+                    txtModelJson.CodeText = MainModelJson.Export(
+                        CaptureSettings(), CodexModelCatalog.GetCustomOptions(), includeKey);
+                    jsonEditorDirty = false;
+                }
+                RefreshTomlPreview();
+            }
+            finally
+            {
+                syncingDeveloperPanel = false;
+            }
+        }
+
+        private void RefreshTomlPreview()
+        {
+            if (txtTomlPreview == null) return;
+            try
+            {
+                AppSettings settings = CaptureSettings();
+                string previewCatalogPath = CodexModelCatalog.NeedsSpeedCatalog(settings)
+                    ? Path.Combine(
+                        Path.GetDirectoryName(modelCatalogPath),
+                        "api-models",
+                        CodexModelCatalog.GetSpeedCatalogFileName(
+                            settings.Model, CodexModelCatalog.NormalizeSpeed(settings.ServiceTier)))
+                    : null;
+                txtTomlPreview.CodeText = TomlGenerator.Build(settings, previewCatalogPath);
+            }
+            catch (Exception ex)
+            {
+                txtTomlPreview.CodeText = "# 预览暂不可用：" + ex.Message;
+            }
+        }
+
+        private void ApplyDeveloperJsonToForm()
+        {
+            if (txtModelJson == null) return;
+            CustomDropdownOptions previousOptions = CodexModelCatalog.GetCustomOptions();
+            try
+            {
+                AppSettings current = CaptureSettings();
+                MainModelJsonApplyResult result = MainModelJson.Apply(
+                    txtModelJson.CodeText, current, previousOptions);
+
+                if (result.OptionsUpdated)
+                    CodexModelCatalog.SetCustomOptions(result.Options);
+
+                CodexModelCatalog.Validate(result.Settings);
+
+                if (result.OptionsUpdated)
+                    MainModelJson.SaveCustomOptions(customOptionsPath, result.Options);
+
+                syncingDeveloperPanel = true;
+                try
+                {
+                    ApplyMainModelSettingsFromJson(result.Settings);
+                }
+                finally
+                {
+                    syncingDeveloperPanel = false;
+                }
+
+                jsonEditorDirty = false;
+                SyncDeveloperPanelFromForm(true);
+                string message = "已应用到主模型表单（更新 " + result.UpdatedFieldCount + " 项" +
+                    (result.OptionsUpdated ? "，自定义下拉选项已保存" : "") + "）。";
+                SetJsonFeedback(message, false);
+                lblStatus.Text = message;
+            }
+            catch (Exception ex)
+            {
+                CodexModelCatalog.SetCustomOptions(previousOptions);
+                SetJsonFeedback("应用失败：" + ex.Message, true);
+                lblStatus.Text = "JSON 应用失败：" + ex.Message;
+            }
+        }
+
+        private void ApplyMainModelSettingsFromJson(AppSettings settings)
+        {
+            cmbSavedProvider.SelectedIndex = 0;
+            txtProfile.Text = settings.Profile;
+            if (settings.ProviderModeIndex >= 0 && settings.ProviderModeIndex < cmbProviderMode.Items.Count)
+                cmbProviderMode.SelectedIndex = settings.ProviderModeIndex;
+            txtProviderId.Text = settings.ProviderId;
+            txtProviderName.Text = settings.ProviderName;
+            txtBaseUrl.Text = settings.BaseUrl;
+            txtMainKeyEnv.Text = settings.MainKeyEnv;
+            txtMainApiKey.Text = settings.MainApiKey;
+            RefreshModelChoices();
+            cmbModel.Text = settings.Model;
+            RestoreModelOptions(settings.Reasoning, settings.ServiceTier);
+            chkSupportsWebSockets.Checked = settings.SupportsWebSockets;
+            cmbLaunchPermissions.SelectedItem = settings.LaunchPermissions ?? CodexPermissions.Inherit;
+            UpdateEnabledState();
+            UpdateProfilePathLabel();
+        }
+
+        private void FormatDeveloperJson()
+        {
+            if (txtModelJson == null) return;
+            try
+            {
+                string formatted = MainModelJson.FormatJson(txtModelJson.CodeText);
+                bool wasDirty = jsonEditorDirty;
+                syncingDeveloperPanel = true;
+                try { txtModelJson.CodeText = formatted; }
+                finally { syncingDeveloperPanel = false; }
+                jsonEditorDirty = wasDirty;
+                SetJsonFeedback("JSON 语法正常，已格式化。", false);
+            }
+            catch (Exception ex)
+            {
+                SetJsonFeedback(ex.Message, true);
+            }
+        }
+
+        private void ImportDeveloperJsonFile()
+        {
+            using (var dialog = new OpenFileDialog())
+            {
+                dialog.Title = "导入主模型 JSON 配置";
+                dialog.Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*";
+                dialog.CheckFileExists = true;
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string content = File.ReadAllText(dialog.FileName, Encoding.UTF8);
+                    syncingDeveloperPanel = true;
+                    try { txtModelJson.CodeText = content; }
+                    finally { syncingDeveloperPanel = false; }
+                    jsonEditorDirty = true;
+                    ApplyDeveloperJsonToForm();
+                }
+                catch (Exception ex)
+                {
+                    SetJsonFeedback("导入失败：" + ex.Message, true);
+                }
+            }
+        }
+
+        private void ExportDeveloperJsonFile()
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Title = "导出主模型 JSON 配置";
+                dialog.Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*";
+                string profileName = String.IsNullOrWhiteSpace(txtProfile.Text) ? "profile" : txtProfile.Text.Trim();
+                dialog.FileName = profileName + ".main-model.json";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string content = jsonEditorDirty
+                        ? txtModelJson.CodeText
+                        : MainModelJson.Export(CaptureSettings(), CodexModelCatalog.GetCustomOptions(),
+                            chkJsonIncludeApiKey != null && chkJsonIncludeApiKey.Checked);
+                    AtomicFile.WriteAllText(dialog.FileName, content);
+                    SetJsonFeedback("已导出 JSON：" + dialog.FileName, false);
+                    lblStatus.Text = "已导出主模型 JSON：" + dialog.FileName;
+                }
+                catch (Exception ex)
+                {
+                    SetJsonFeedback("导出失败：" + ex.Message, true);
+                }
+            }
+        }
+
+        private void ResetCustomDropdownOptions()
+        {
+            var answer = MessageBox.Show(this,
+                "确定清空已自定义的下拉选项（models / reasoning_levels / speed_tiers / model_capabilities）并恢复内置默认列表？\r\n\r\n当前表单已填写的值不受影响。",
+                "重置自定义选项", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (answer != DialogResult.Yes) return;
+            try
+            {
+                CodexModelCatalog.SetCustomOptions(new CustomDropdownOptions());
+                AtomicFile.TryDeleteSilently(customOptionsPath);
+                RefreshModelChoices();
+                RefreshModelOptions();
+                jsonEditorDirty = false;
+                SyncDeveloperPanelFromForm(true);
+                SetJsonFeedback("已恢复内置默认下拉选项。", false);
+                lblStatus.Text = "已重置自定义下拉选项。";
+            }
+            catch (Exception ex)
+            {
+                SetJsonFeedback("重置失败：" + ex.Message, true);
+            }
+        }
+
+        private void CopyCodeText(string text, string successMessage)
+        {
+            try
+            {
+                if (!String.IsNullOrEmpty(text)) Clipboard.SetText(text);
+                lblStatus.Text = successMessage;
+                if (devJsonView != null && devJsonView.Visible) SetJsonFeedback(successMessage, false);
+            }
+            catch (Exception ex)
+            {
+                lblStatus.Text = "复制失败：" + ex.Message;
+            }
+        }
+
+        private void SetJsonFeedback(string message, bool isError)
+        {
+            if (lblJsonFeedback == null) return;
+            lblJsonFeedback.ForeColor = isError ? WarningInk : Accent;
+            lblJsonFeedback.Text = message;
+        }
+
+        // ---------- 模型下拉与智能推理联动 ----------
+
+        private void RefreshModelChoices()
+        {
+            if (cmbModel == null || txtProviderId == null || txtBaseUrl == null) return;
+            string[] models = cmbProviderMode.SelectedIndex == 0
+                ? CodexModelCatalog.MergeCustomModels(
+                    providerStore.GetFetchedModelIds(txtProviderId.Text, txtBaseUrl.Text))
+                : CodexModelCatalog.ListModelIds();
+            string currentModel = cmbModel.Text;
+            refreshingModelChoices = true;
+            cmbModel.BeginUpdate();
+            try
+            {
+                cmbModel.Items.Clear();
+                cmbModel.Items.AddRange(models);
+                cmbModel.Text = currentModel;
+            }
+            finally
+            {
+                cmbModel.EndUpdate();
+                refreshingModelChoices = false;
+            }
+        }
+
+        private void RefreshModelOptions()
+        {
+            string modelId = cmbModel.Text.Trim();
+            CodexModelCatalog model = CodexModelCatalog.Find(modelId);
+            string[] reasoningLevels = CodexModelCatalog.GetAvailableReasoningLevels(modelId);
+            string[] speedTiers = CodexModelCatalog.GetAvailableSpeedTiers(modelId);
+
+            string defaultLabel = "使用模型默认";
+            if (model != null && !String.IsNullOrEmpty(model.DefaultReasoning))
+                defaultLabel += "（" + model.DefaultReasoning + "）";
+            else if (model == null)
+                defaultLabel += "（不显式写入）";
+
+            string resolvedReasoning = CodexModelCatalog.ResolveClosestReasoning(preferredReasoning, reasoningLevels);
+            string resolvedSpeed = CodexModelCatalog.ResolveClosestSpeed(preferredSpeed, speedTiers);
+
+            refreshingModelOptions = true;
+            cmbReasoning.BeginUpdate();
+            cmbReasoning.Items.Clear();
+            cmbReasoning.Items.Add(new ModelOption("", defaultLabel));
+            foreach (string level in reasoningLevels)
+                cmbReasoning.Items.Add(new ModelOption(level, CodexModelCatalog.FormatReasoningLabel(level)));
+            SelectModelOption(cmbReasoning, resolvedReasoning);
+            cmbReasoning.EndUpdate();
+
+            cmbServiceTier.BeginUpdate();
+            cmbServiceTier.Items.Clear();
+            cmbServiceTier.Items.Add(new ModelOption("auto", CodexModelCatalog.FormatSpeedLabel("auto")));
+            foreach (string speed in speedTiers)
+                cmbServiceTier.Items.Add(new ModelOption(speed, CodexModelCatalog.FormatSpeedLabel(speed)));
+            SelectModelOption(cmbServiceTier, resolvedSpeed);
+            cmbServiceTier.EndUpdate();
+            refreshingModelOptions = false;
+
+            if (lblStatus != null && !busyOperation)
+            {
+                bool reasoningAdjusted = !String.Equals(resolvedReasoning, preferredReasoning, StringComparison.Ordinal);
+                bool speedAdjusted = !String.Equals(resolvedSpeed, preferredSpeed, StringComparison.Ordinal);
+                if (reasoningAdjusted && speedAdjusted)
+                {
+                    lblStatus.Text = "模型 " + modelId + " 不支持原推理/速度档位，已自动匹配为 " +
+                        (resolvedReasoning.Length == 0 ? "默认" : resolvedReasoning) + " / " + resolvedSpeed + "。";
+                }
+                else if (reasoningAdjusted)
+                {
+                    lblStatus.Text = "模型 " + modelId + " 不支持「" + preferredReasoning +
+                        "」，推理强度已自动就近匹配为「" +
+                        (resolvedReasoning.Length == 0 ? "使用模型默认" : resolvedReasoning) + "」。";
+                }
+                else if (speedAdjusted)
+                {
+                    lblStatus.Text = "模型 " + modelId + " 不支持原速度档位「" + preferredSpeed +
+                        "」，响应速度已自动调整为「" + resolvedSpeed + "」。";
+                }
+            }
+        }
+
+        private void RestoreModelOptions(string reasoning, string speed)
+        {
+            preferredReasoning = CodexModelCatalog.NormalizeReasoning(reasoning);
+            preferredSpeed = CodexModelCatalog.NormalizeSpeed(speed);
+            RefreshModelOptions();
+        }
+
+        private static string SelectedValue(ComboBox combo)
+        {
+            if (combo == null) return "";
+            var option = combo.SelectedItem as ModelOption;
+            return option == null ? "" : option.Value;
+        }
+
+        private static void SelectModelOption(ComboBox combo, string value)
+        {
+            foreach (ModelOption option in combo.Items)
+            {
+                if (!String.Equals(option.Value, value, StringComparison.Ordinal)) continue;
+                combo.SelectedItem = option;
+                return;
+            }
+            if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+        }
+
+        private sealed class ModelOption
+        {
+            public readonly string Value;
+            private readonly string label;
+
+            public ModelOption(string value, string label)
+            {
+                Value = value;
+                this.label = label;
+            }
+
+            public override string ToString() { return label; }
+        }
+
+        private Control BuildPermissionsPanel()
+        {
+            var panel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top, Height = 74, ColumnCount = 2, RowCount = 2,
+                Margin = Padding.Empty, Padding = new Padding(14, 7, 14, 7)
+            };
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146F));
+            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            var heading = new Label
+            {
+                Text = "启动权限", Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill
+            };
+            cmbLaunchPermissions = new ComboBox
+            {
+                AccessibleName = "启动权限", DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 226, Anchor = AnchorStyles.Left
+            };
+            cmbLaunchPermissions.Items.AddRange(CodexPermissions.Options);
+            var description = new Label
+            {
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
+                AutoEllipsis = true, Margin = new Padding(3, 0, 0, 0)
+            };
+            cmbLaunchPermissions.SelectedIndexChanged += delegate
+            {
+                CodexPermissions permissions = SelectedLaunchPermissions();
+                bool fullAccess = permissions == CodexPermissions.FullAccess;
+                panel.BackColor = fullAccess ? WarningSurface : AccentSurface;
+                heading.ForeColor = fullAccess ? WarningInk : Accent;
+                description.ForeColor = fullAccess ? WarningInk : Ink;
+                description.Text = permissions.Description;
+                OnMainModelFieldChanged();
+            };
+            cmbLaunchPermissions.SelectedItem = CodexPermissions.Inherit;
+            panel.Controls.Add(heading, 0, 0);
+            panel.Controls.Add(cmbLaunchPermissions, 1, 0);
+            panel.Controls.Add(description, 1, 1);
+            return panel;
+        }
+
+        private CodexPermissions SelectedLaunchPermissions()
+        {
+            return cmbLaunchPermissions.SelectedItem as CodexPermissions ?? CodexPermissions.Inherit;
+        }
+
+        // ---------- 候选 API 库 ----------
+
+        private void SavedProviderChanged()
+        {
+            if (refreshingProviders || cmbSavedProvider == null) return;
+            var preset = cmbSavedProvider.SelectedItem as ProviderPreset;
+            if (preset == null) return;
+
+            cmbProviderMode.SelectedIndex = 0;
+            txtProviderId.Text = preset.ProviderId;
+            txtProviderName.Text = preset.DisplayName;
+            cmbModel.Text = preset.Model;
+            txtBaseUrl.Text = preset.BaseUrl;
+            txtMainKeyEnv.Text = preset.KeyEnvironmentName;
+            txtMainApiKey.Text = "";
+            chkShowMainApiKey.Checked = false;
+            if (!String.IsNullOrWhiteSpace(preset.ProtectedApiKey))
+            {
+                try
+                {
+                    txtMainApiKey.Text = Crypto.UnprotectSecret(preset.ProtectedApiKey);
+                }
+                catch (Exception ex)
+                {
+                    lblStatus.Text = "已载入 API，但 Key 无法解密：" + ex.Message;
+                    UpdateEnabledState();
+                    SyncDeveloperPanelFromForm(true);
+                    MessageBox.Show(
+                        "API 配置已载入，但保存的 Key 无法由当前 Windows 用户解密。请重新输入 Key 并更新该候选 API。",
+                        "Key 解密失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            UpdateEnabledState();
+            SyncDeveloperPanelFromForm(true);
+            lblStatus.Text = "已选用候选 API：" + preset.DisplayName;
+        }
+
+        private void SaveCurrentProviderPreset()
+        {
+            try
+            {
+                if (cmbProviderMode.SelectedIndex != 0)
+                    throw new InvalidOperationException("OpenAI 内置提供商不需要保存到第三方 API 候选库。");
+                ValidateProviderFields();
+                Require(cmbModel.Text, "主模型 ID");
+
+                string id = txtProviderId.Text.Trim();
+                string model = cmbModel.Text.Trim();
+                ProviderStore.ValidateGroupCompatibility(providerStore.Presets, id, model,
+                    txtBaseUrl.Text, txtMainKeyEnv.Text, txtMainApiKey.Text);
+                ProviderPreset preset = providerStore.Find(id, model);
+                bool replacing = preset != null;
+                if (replacing)
+                {
+                    var answer = MessageBox.Show(
+                        "候选模型 “" + preset.DisplayName + " · " + preset.Model +
+                        "” 已存在，是否用当前内容更新？",
+                        "更新候选模型", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    if (answer != DialogResult.Yes) return;
+                }
+                else
+                {
+                    preset = new ProviderPreset();
+                    providerStore.Presets.Add(preset);
+                }
+
+                preset.ProviderId = id;
+                preset.DisplayName = txtProviderName.Text.Trim();
+                preset.Model = model;
+                preset.BaseUrl = txtBaseUrl.Text.Trim();
+                preset.KeyEnvironmentName = txtMainKeyEnv.Text.Trim();
+                preset.ProtectedApiKey = String.IsNullOrWhiteSpace(txtMainApiKey.Text)
+                    ? "" : Crypto.ProtectSecret(txtMainApiKey.Text);
+
+                ProviderStore.Sort(providerStore.Presets);
+                providerStore.Save();
+                RefreshProviderChoices(id, model);
+                SaveSettings();
+                lblStatus.Text = (replacing ? "已更新候选 API：" : "已保存候选 API：") + preset.DisplayName;
+            }
+            catch (Exception ex)
+            {
+                lblStatus.Text = "候选 API 保存失败：" + ex.Message;
+                MessageBox.Show(ex.Message, "无法保存候选 API", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void DeleteSelectedProviderPreset()
+        {
+            var preset = cmbSavedProvider == null
+                ? null : cmbSavedProvider.SelectedItem as ProviderPreset;
+            if (preset == null)
+            {
+                MessageBox.Show("请先选择要删除的候选 API。", "未选择",
+                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            var answer = MessageBox.Show(
+                "确定删除候选 API “" + preset.DisplayName + "”及其加密 Key？\r\n\r\n" +
+                "已经生成的 CLI Profile 不会被删除。",
+                "确认删除", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+            if (answer != DialogResult.Yes) return;
+
+            providerStore.Presets.Remove(preset);
+            txtMainApiKey.Text = "";
+            chkShowMainApiKey.Checked = false;
+            providerStore.Save();
+            RefreshProviderChoices(null);
+            SaveSettings();
+            SyncDeveloperPanelFromForm(true);
+            lblStatus.Text = "已删除候选 API：" + preset.DisplayName;
+        }
+
+        private void RefreshProviderChoices(string selectedProviderId, string selectedModel = null, bool applyPreset = true)
+        {
+            if (cmbSavedProvider == null) return;
+            refreshingProviders = true;
+            try
+            {
+                cmbSavedProvider.Items.Clear();
+                cmbSavedProvider.Items.Add("（未选择：使用当前手动配置）");
+                int selectedIndex = 0;
+                for (int i = 0; i < providerStore.Presets.Count; i++)
+                {
+                    cmbSavedProvider.Items.Add(providerStore.Presets[i]);
+                    if (!String.IsNullOrWhiteSpace(selectedProviderId) &&
+                        String.Equals(providerStore.Presets[i].ProviderId, selectedProviderId,
+                            StringComparison.OrdinalIgnoreCase) &&
+                        (String.IsNullOrWhiteSpace(selectedModel) ||
+                         String.Equals(providerStore.Presets[i].Model, selectedModel,
+                             StringComparison.OrdinalIgnoreCase)))
+                        selectedIndex = i + 1;
+                }
+                cmbSavedProvider.SelectedIndex = selectedIndex;
+            }
+            finally
+            {
+                refreshingProviders = false;
+            }
+            if (applyPreset && cmbSavedProvider.SelectedItem is ProviderPreset) SavedProviderChanged();
+        }
+    }
+}

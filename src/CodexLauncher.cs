@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Xml;
 
@@ -222,7 +223,9 @@ namespace CodexCliProfileManager
             psi.WindowStyle = ProcessWindowStyle.Normal;
             psi.WorkingDirectory = workDir;
             ApplyChildEnvironment(psi, settings, modelCatalogPath);
-            Process.Start(psi);
+            using (Process.Start(psi))
+            {
+            }
         }
 
         private static ProcessStartInfo CreateSessionStartInfo(AppSettings settings,
@@ -242,23 +245,30 @@ namespace CodexCliProfileManager
         }
 
         public static SessionCommandResult ArchiveSession(AppSettings settings,
-            string modelCatalogPath, string home, string sessionId)
+            string modelCatalogPath, string home, string sessionId,
+            CancellationToken cancellationToken = default(CancellationToken))
         {
             Guid id;
             if (!Guid.TryParseExact(sessionId, "D", out id))
                 throw new InvalidOperationException("会话 ID 无效：" + sessionId);
             if (!Directory.Exists(home))
                 throw new DirectoryNotFoundException("会话目录不存在：" + home);
+            cancellationToken.ThrowIfCancellationRequested();
 
             var psi = CreateSessionStartInfo(settings, modelCatalogPath, "app-server");
             psi.EnvironmentVariables["CODEX_HOME"] = Path.GetFullPath(home);
             using (var process = Process.Start(psi))
+            using (cancellationToken.Register(delegate { TryKillProcess(process); }))
             {
                 Task<string> stderr = process.StandardError.ReadToEndAsync();
                 try
                 {
                     Task<SessionCommandResult> exchange = RequestArchiveAsync(process, id);
-                    if (Task.WhenAny(exchange, Task.Delay(SessionCommandTimeoutMs)).GetAwaiter().GetResult() != exchange)
+                    Task completed = Task.WhenAny(exchange, Task.Delay(SessionCommandTimeoutMs, cancellationToken))
+                        .GetAwaiter().GetResult();
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
+                    if (completed != exchange)
                         throw new TimeoutException("Codex 归档超过 60 秒。请刷新会话列表确认结果后再试。");
                     SessionCommandResult result = exchange.GetAwaiter().GetResult();
                     if (result != null) return result;
@@ -271,15 +281,16 @@ namespace CodexCliProfileManager
                             (detail.Length == 0 ? "" : "\r\n\r\n" + detail)
                     };
                 }
+                catch (TaskCanceledException)
+                {
+                    throw new OperationCanceledException(cancellationToken);
+                }
                 finally
                 {
                     try { process.StandardInput.Close(); }
                     catch (IOException) { }
                     if (!process.WaitForExit(2000))
-                    {
-                        try { process.Kill(); }
-                        catch (InvalidOperationException) { }
-                    }
+                        TryKillProcess(process);
                 }
             }
         }
@@ -289,7 +300,8 @@ namespace CodexCliProfileManager
             StreamWriter input = process.StandardInput;
             StreamReader output = process.StandardOutput;
             input.WriteLine("{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":" +
-                "{\"name\":\"codex_cli_profile_manager\",\"version\":\"1.0\"}}}");
+                "{\"name\":\"codex_cli_profile_manager\",\"version\":" +
+                TomlGenerator.JsonString(AppVersion.Semantic) + "}}}");
             input.Flush();
             SessionCommandResult initialized = await ReadSessionReplyAsync(output, "1").ConfigureAwait(false);
             if (initialized == null || initialized.ExitCode != 0) return initialized;
@@ -330,13 +342,25 @@ namespace CodexCliProfileManager
         public static SessionCommandResult RunSessionCommand(AppSettings settings,
             string modelCatalogPath, IList<string> arguments)
         {
+            return RunSessionCommand(settings, modelCatalogPath, null, arguments);
+        }
+
+        /// <summary>后台运行本地会话命令；传入 home 时显式锁定 CODEX_HOME，避免与当前表单错位。</summary>
+        public static SessionCommandResult RunSessionCommand(AppSettings settings,
+            string modelCatalogPath, string home, IList<string> arguments,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             var quoted = new List<string>();
             foreach (string argument in arguments) quoted.Add(QuoteArg(argument));
             var psi = CreateSessionStartInfo(settings, modelCatalogPath, String.Join(" ", quoted.ToArray()));
+            if (!String.IsNullOrWhiteSpace(home))
+                psi.EnvironmentVariables["CODEX_HOME"] = Path.GetFullPath(home);
 
             var result = new SessionCommandResult();
             var error = new StringBuilder();
             using (var process = new Process())
+            using (cancellationToken.Register(delegate { TryKillProcess(process); }))
             {
                 process.StartInfo = psi;
                 process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e)
@@ -348,12 +372,16 @@ namespace CodexCliProfileManager
                 // 关闭 stdin：万一命令想交互确认，立即读到 EOF 而不是挂起。
                 try { process.StandardInput.Close(); }
                 catch { }
-                System.Threading.Tasks.Task<string> stdout =
-                    process.StandardOutput.ReadToEndAsync();
-                if (!process.WaitForExit(SessionCommandTimeoutMs))
+                Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+                bool exited = process.WaitForExit(SessionCommandTimeoutMs);
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    try { process.Kill(); }
-                    catch { }
+                    TryKillProcess(process);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                if (!exited)
+                {
+                    TryKillProcess(process);
                     throw new TimeoutException("codex " + psi.Arguments + " 超过 60 秒未结束。");
                 }
                 process.WaitForExit();   // 等待异步 stderr 读完
@@ -381,6 +409,14 @@ namespace CodexCliProfileManager
         /// <summary>运行一次 codex exec 验证配置；成功返回组合输出，失败抛异常。</summary>
         public static string Validate(AppSettings settings, string modelCatalogPath)
         {
+            return Validate(settings, modelCatalogPath, CancellationToken.None);
+        }
+
+        /// <summary>运行一次可取消的 codex exec 验证配置；取消时立刻终止子进程。</summary>
+        public static string Validate(AppSettings settings, string modelCatalogPath,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             string codex = FindCodexExe(settings.CodexPath);
             var psi = new ProcessStartInfo();
             psi.FileName = codex;
@@ -394,17 +430,25 @@ namespace CodexCliProfileManager
             psi.WorkingDirectory = settings.WorkDir.Trim();
             ApplyChildEnvironment(psi, settings, modelCatalogPath);
             using (var process = Process.Start(psi))
+            using (cancellationToken.Register(delegate { TryKillProcess(process); }))
             {
                 process.StandardInput.Close();
                 var output = process.StandardOutput.ReadToEndAsync();
                 var error = process.StandardError.ReadToEndAsync();
-                if (!process.WaitForExit(30000))
+                bool exited = process.WaitForExit(30000);
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    try { process.Kill(); }
-                    catch { }
+                    TryKillProcess(process);
+                    throw new OperationCanceledException(cancellationToken);
+                }
+                if (!exited)
+                {
+                    TryKillProcess(process);
                     throw new TimeoutException("Codex 配置验证超过 30 秒。");
                 }
-                string combined = (output.Result + "\r\n" + error.Result).Trim();
+                string stdoutText = output.Wait(5000) ? output.Result : "";
+                string stderrText = error.Wait(5000) ? error.Result : "";
+                string combined = (stdoutText + "\r\n" + stderrText).Trim();
                 if (process.ExitCode != 0)
                 {
                     string hint = settings.CustomProviderMode &&
@@ -414,6 +458,17 @@ namespace CodexCliProfileManager
                     throw new InvalidOperationException(hint + "Codex 返回退出码 " + process.ExitCode + "：\r\n\r\n" + combined);
                 }
                 return combined;
+            }
+        }
+
+        private static void TryKillProcess(Process process)
+        {
+            try
+            {
+                if (process != null && !process.HasExited) process.Kill();
+            }
+            catch
+            {
             }
         }
 

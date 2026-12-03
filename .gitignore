@@ -18,6 +18,7 @@ settings.txt
 providers.v1.dat
 models.v1.json
 fetched-models.v1.json
+custom-options.v1.json
 *.config.toml
 auth.json
 sessions/

@@ -8,6 +8,8 @@ $projectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $srcDir = Join-Path $projectDir 'src'
 $testsDir = Join-Path $projectDir 'tests'
 $manifest = Join-Path $projectDir 'app.manifest'
+$icon = Join-Path $projectDir 'app.ico'
+$assemblyInfo = Join-Path $srcDir 'AssemblyInfo.cs'
 $catalog = Join-Path $srcDir 'openai-model-capabilities.json'
 $catalogResource = "/resource:$catalog,CodexCliProfileManager.openai-model-capabilities.json"
 
@@ -30,6 +32,7 @@ $references = @(
     '/reference:System.dll',
     '/reference:System.Core.dll',
     '/reference:System.Drawing.dll',
+    '/reference:System.IO.Compression.FileSystem.dll',
     '/reference:System.Runtime.Serialization.dll',
     '/reference:System.Security.dll',
     '/reference:System.Windows.Forms.dll'
@@ -43,6 +46,9 @@ if ($sources.Count -eq 0) {
 if (-not (Test-Path -LiteralPath $manifest)) {
     throw "找不到应用程序清单：$manifest"
 }
+if (-not (Test-Path -LiteralPath $icon)) {
+    throw "找不到应用程序图标：$icon"
+}
 # 守护：清单必须纯 ASCII。无 BOM 的清单若含非 ASCII 字节，
 # Windows SxS 加载器会按 ANSI 解析，导致“并行配置不正确”启动错误。
 $manifestBytes = [System.IO.File]::ReadAllBytes($manifest)
@@ -51,12 +57,23 @@ if ($nonAsciiCount -gt 0) {
     throw "app.manifest 必须是纯 ASCII（发现 $nonAsciiCount 个非 ASCII 字节，会导致 SxS 启动错误）"
 }
 
+# 守护：app.manifest 与 AssemblyInfo.cs 的四段版本号必须保持一致。
+$manifestText = [System.Text.Encoding]::ASCII.GetString($manifestBytes)
+$assemblyText = [System.IO.File]::ReadAllText($assemblyInfo, [System.Text.Encoding]::UTF8)
+$manifestVersionMatch = [regex]::Match($manifestText, '<assemblyIdentity\b[^>]*\bversion="([^"]+)"')
+$assemblyVersionMatch = [regex]::Match($assemblyText, '\[assembly:\s*AssemblyVersion\("([^"]+)"\)\]')
+if ($manifestVersionMatch.Success -and $assemblyVersionMatch.Success -and
+    $manifestVersionMatch.Groups[1].Value -ne $assemblyVersionMatch.Groups[1].Value) {
+    throw "版本号不一致：app.manifest=$($manifestVersionMatch.Groups[1].Value)，AssemblyInfo.cs=$($assemblyVersionMatch.Groups[1].Value)"
+}
+
 Write-Output "编译器：$compiler"
 Write-Output "输出：  $output"
 
 & $compiler /nologo /optimize+ /target:winexe /platform:anycpu /codepage:65001 `
     /out:$output `
     /win32manifest:$manifest `
+    /win32icon:$icon `
     $catalogResource `
     $references `
     $sources

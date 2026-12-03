@@ -54,21 +54,6 @@ namespace CodexCliProfileManager
                 sb.AppendLine();
             }
 
-            if (s.SlimCli)
-            {
-                sb.AppendLine("[features]");
-                sb.AppendLine("apps = false");
-                sb.AppendLine();
-                sb.AppendLine("[mcp_servers.node_repl]");
-                sb.AppendLine("enabled = false");
-                sb.AppendLine();
-                sb.AppendLine("[mcp_servers.openaiDeveloperDocs]");
-                sb.AppendLine("enabled = false");
-                sb.AppendLine();
-                sb.AppendLine("[plugins.\"data-analytics@openai-curated-remote\"]");
-                sb.AppendLine("enabled = false");
-            }
-
             return sb.ToString();
         }
 
@@ -202,11 +187,6 @@ namespace CodexCliProfileManager
                 else if (key == "env_key") profile.EnvKey = ParseString(rawValue);
                 else if (key == "supports_websockets") profile.SupportsWebSockets = ParseBoolean(rawValue, false);
                 return;
-            }
-
-            if (String.Equals(section, "features", StringComparison.Ordinal))
-            {
-                if (key == "apps") profile.SlimFeatures = !ParseBoolean(rawValue, true);
             }
         }
 

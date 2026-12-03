@@ -1,0 +1,87 @@
+name: Release Windows package
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.5.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve release tag and verify version
+        id: meta
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            '${{ inputs.tag }}'
+          } else {
+            '${{ github.ref_name }}'
+          }
+          if (-not ($tag -match '^v(\d+\.\d+\.\d+)$')) {
+            throw "Release tag must follow vX.Y.Z format, got: $tag"
+          }
+          $expectedVersion = "$($Matches[1]).0"
+          $assemblyText = Get-Content -LiteralPath '.\src\AssemblyInfo.cs' -Raw -Encoding UTF8
+          $assemblyMatch = [regex]::Match($assemblyText, '\[assembly:\s*AssemblyVersion\("([^"]+)"\)\]')
+          if (-not $assemblyMatch.Success -or $assemblyMatch.Groups[1].Value -ne $expectedVersion) {
+            throw "Tag $tag expects AssemblyVersion $expectedVersion, found $($assemblyMatch.Groups[1].Value)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding UTF8
+
+      - name: Build and test with the Framework compiler
+        shell: powershell
+        run: .\build.ps1 -BuildTests
+
+      - name: Build the solution
+        run: dotnet build .\CodexCliProfileManager.sln --configuration Release
+
+      - name: Run the SDK-built tests
+        run: .\tests\bin\Release\net48\CodexCliProfileManager.Tests.exe
+
+      - name: Package release archive and checksum
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $outDir = Join-Path (Get-Location) 'bin\release-assets'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipName = "Codex-Cli-Profiles-$tag-windows.zip"
+          $zipPath = Join-Path $outDir $zipName
+          $shaPath = "$zipPath.sha256"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path '.\CodexCliProfileManager.exe', '.\README.md', '.\LICENSE' -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath $shaPath -Encoding ASCII -NoNewline
+
+      - name: Publish GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $zipPath = "bin\release-assets\Codex-Cli-Profiles-$tag-windows.zip"
+          $shaPath = "$zipPath.sha256"
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag 2>&1 | Out-Null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = 'Stop'
+          if ($releaseExists) {
+            gh release upload $tag $zipPath $shaPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+          } else {
+            gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          }

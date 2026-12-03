@@ -9,6 +9,7 @@ namespace CodexCliProfileManager
         [STAThread]
         private static void Main()
         {
+            AppUpdater.CleanupOldBinary();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);

@@ -8,7 +8,7 @@ namespace CodexCliProfileManager
     /// <summary>
     /// settings.txt 的读写。格式保持与历史版本兼容：每行 key=base64(utf8)。
     /// 读取时仅覆盖存在的键，缺失键保留 AppSettings 默认值；
-    /// 旧版的视觉相关键（visionMode/vision 等）在 v1.2 起被忽略。
+    /// 已移除的历史键（visionMode/slimCli 等）会被静默忽略。
     /// </summary>
     internal static class SettingsStore
     {
@@ -52,11 +52,6 @@ namespace CodexCliProfileManager
                 bool parsed;
                 if (Boolean.TryParse(value, out parsed)) settings.NoAltScreen = parsed;
             }
-            if (values.TryGetValue("slimCli", out value))
-            {
-                bool parsed;
-                if (Boolean.TryParse(value, out parsed)) settings.SlimCli = parsed;
-            }
             if (values.TryGetValue("unixShell", out value))
             {
                 bool parsed;
@@ -99,7 +94,6 @@ namespace CodexCliProfileManager
             values["launchArgs"] = settings.LaunchArgs;
             values["launchPermissions"] = settings.LaunchPermissions.Id;
             values["noAltScreen"] = settings.NoAltScreen.ToString();
-            values["slimCli"] = settings.SlimCli.ToString();
             values["unixShell"] = settings.UnixShellEnabled.ToString();
             values["bashPath"] = settings.BashPath ?? "";
             values["sessionIsolation"] = settings.SessionIsolationEnabled.ToString();
