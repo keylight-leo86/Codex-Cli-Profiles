@@ -64,7 +64,9 @@ namespace CodexCliProfileManager
             var sb = new StringBuilder();
             sb.AppendLine("{");
             sb.Append("  \"profile\": ").Append(TomlGenerator.JsonString((s.Profile ?? "").Trim())).AppendLine(",");
-            sb.Append("  \"provider_mode\": ").Append(TomlGenerator.JsonString(s.CustomProviderMode ? "custom" : "openai")).AppendLine(",");
+            string providerModeValue = s.ChatCompletionsMode
+                ? "chat" : (s.CustomProviderMode ? "custom" : "openai");
+            sb.Append("  \"provider_mode\": ").Append(TomlGenerator.JsonString(providerModeValue)).AppendLine(",");
             sb.Append("  \"provider_id\": ").Append(TomlGenerator.JsonString((s.ProviderId ?? "").Trim())).AppendLine(",");
             sb.Append("  \"provider_name\": ").Append(TomlGenerator.JsonString((s.ProviderName ?? "").Trim())).AppendLine(",");
             sb.Append("  \"model\": ").Append(TomlGenerator.JsonString((s.Model ?? "").Trim())).AppendLine(",");
@@ -121,9 +123,11 @@ namespace CodexCliProfileManager
                         break;
                     case "provider_mode":
                         string mode = RequireString(element, key).Trim().ToLowerInvariant();
-                        if (mode == "custom") updated.ProviderModeIndex = 0;
-                        else if (mode == "openai") updated.ProviderModeIndex = 1;
-                        else throw new InvalidOperationException("provider_mode 仅支持 \"custom\" 或 \"openai\"。");
+                        if (mode == "custom" || mode == "responses") updated.ProviderModeIndex = AppSettings.ModeCustomResponses;
+                        else if (mode == "openai") updated.ProviderModeIndex = AppSettings.ModeOpenAiBuiltIn;
+                        else if (mode == "chat" || mode == "chat_completions" || mode == "chat-completions")
+                            updated.ProviderModeIndex = AppSettings.ModeCustomChatCompletions;
+                        else throw new InvalidOperationException("provider_mode 仅支持 \"custom\"（Responses）、\"chat\"（Chat Completions）或 \"openai\"。");
                         count++;
                         break;
                     case "provider_id":

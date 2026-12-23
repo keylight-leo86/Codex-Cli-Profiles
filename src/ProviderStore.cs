@@ -62,7 +62,7 @@ namespace CodexCliProfileManager
                         if (String.IsNullOrWhiteSpace(line) || line.StartsWith("#", StringComparison.Ordinal))
                             continue;
                         string[] fields = line.Split('|');
-                        if (fields.Length != 6) continue;
+                        if (fields.Length < 6) continue;
                         var preset = new ProviderPreset();
                         preset.ProviderId = DecodeField(fields[0]);
                         preset.DisplayName = DecodeField(fields[1]);
@@ -70,6 +70,13 @@ namespace CodexCliProfileManager
                         preset.BaseUrl = DecodeField(fields[3]);
                         preset.KeyEnvironmentName = DecodeField(fields[4]);
                         preset.ProtectedApiKey = DecodeField(fields[5]);
+                        if (fields.Length >= 7)
+                        {
+                            string mode = DecodeField(fields[6]);
+                            preset.ProviderModeIndex = String.Equals(mode, "chat", StringComparison.OrdinalIgnoreCase)
+                                ? AppSettings.ModeCustomChatCompletions
+                                : AppSettings.ModeCustomResponses;
+                        }
                         if (!String.IsNullOrWhiteSpace(preset.ProviderId)) presets.Add(preset);
                     }
                 }
@@ -107,12 +114,15 @@ namespace CodexCliProfileManager
             sb.AppendLine("# Codex CLI Profile Manager provider library v1");
             foreach (ProviderPreset preset in presets)
             {
+                string modeTag = preset.ProviderModeIndex == AppSettings.ModeCustomChatCompletions
+                    ? "chat" : "responses";
                 sb.Append(EncodeField(preset.ProviderId)).Append('|')
                     .Append(EncodeField(preset.DisplayName)).Append('|')
                     .Append(EncodeField(preset.Model)).Append('|')
                     .Append(EncodeField(preset.BaseUrl)).Append('|')
                     .Append(EncodeField(preset.KeyEnvironmentName)).Append('|')
-                    .AppendLine(EncodeField(preset.ProtectedApiKey));
+                    .Append(EncodeField(preset.ProtectedApiKey)).Append('|')
+                    .AppendLine(EncodeField(modeTag));
             }
             AtomicFile.WriteAllText(providersPath, sb.ToString());
             ExportModelCatalog();
@@ -180,8 +190,9 @@ namespace CodexCliProfileManager
 
                 if (!sameBaseUrl || !sameKey)
                     throw new InvalidOperationException(
-                        "同一提供商 ID 下的候选模型必须使用相同的 API Base URL 和 Key。" +
-                        "如需保存另一个接口或 Key，请使用新的提供商 ID。");
+                        "提供商 ID「" + providerId + "」已被已有候选条目（" + preset.BaseUrl + "）使用，" +
+                        "同一提供商 ID 下的候选模型必须使用相同的 API Base URL 和 Key。\r\n\r\n" +
+                        "如需保存新的中转站或密钥，请修改下方的「提供商 ID」后再保存。");
             }
         }
 

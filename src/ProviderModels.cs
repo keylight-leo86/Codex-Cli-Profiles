@@ -40,6 +40,8 @@ namespace CodexCliProfileManager
                 throw new InvalidOperationException("API Base URL 必须是有效的 http/https 地址。");
 
             string trimmed = baseUrl.Trim().TrimEnd('/');
+            if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+                trimmed = trimmed.Substring(0, trimmed.Length - "/chat/completions".Length).TrimEnd('/');
             var candidates = new List<string> { trimmed + "/models" };
             if (!trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
                 candidates.Add(trimmed + "/v1/models");

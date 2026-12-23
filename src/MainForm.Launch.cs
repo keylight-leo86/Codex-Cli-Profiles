@@ -107,16 +107,35 @@ namespace CodexCliProfileManager
 
         // ---------- 状态与校验 ----------
 
+        private bool IsCustomProviderSelected()
+        {
+            return cmbProviderMode != null &&
+                (cmbProviderMode.SelectedIndex == AppSettings.ModeCustomResponses ||
+                 cmbProviderMode.SelectedIndex == AppSettings.ModeCustomChatCompletions);
+        }
+
+        private bool IsChatCompletionsSelected()
+        {
+            return cmbProviderMode != null &&
+                cmbProviderMode.SelectedIndex == AppSettings.ModeCustomChatCompletions;
+        }
+
         private void UpdateEnabledState()
         {
-            bool custom = cmbProviderMode != null && cmbProviderMode.SelectedIndex == 0;
+            bool custom = IsCustomProviderSelected();
+            bool chat = IsChatCompletionsSelected();
             if (txtProviderId != null) txtProviderId.Enabled = custom;
             if (txtProviderName != null) txtProviderName.Enabled = custom;
             if (txtBaseUrl != null) txtBaseUrl.Enabled = custom;
             if (txtMainKeyEnv != null) txtMainKeyEnv.Enabled = custom;
             if (txtMainApiKey != null) txtMainApiKey.Enabled = custom;
             if (chkShowMainApiKey != null) chkShowMainApiKey.Enabled = custom;
-            if (chkSupportsWebSockets != null) chkSupportsWebSockets.Enabled = custom;
+            if (chkSupportsWebSockets != null)
+            {
+                chkSupportsWebSockets.Enabled = custom && !chat;
+                if (chat && chkSupportsWebSockets.Checked) chkSupportsWebSockets.Checked = false;
+            }
+            UpdateProviderModeHints();
             UpdateUnixShellEnabledState();
         }
 
@@ -223,7 +242,7 @@ namespace CodexCliProfileManager
                 CodexLauncher.ResolveBashPath(settings);
             CodexLauncher.BuildLaunchArguments(settings, null);
 
-            if (cmbProviderMode.SelectedIndex == 0)
+            if (IsCustomProviderSelected())
                 ValidateProviderFields();
         }
 
@@ -235,8 +254,9 @@ namespace CodexCliProfileManager
             string providerId = txtProviderId.Text.Trim();
             if (String.Equals(providerId, "openai", StringComparison.OrdinalIgnoreCase) ||
                 String.Equals(providerId, "ollama", StringComparison.OrdinalIgnoreCase) ||
-                String.Equals(providerId, "lmstudio", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("自定义提供商 ID 不能使用保留名称 openai、ollama 或 lmstudio。");
+                String.Equals(providerId, "lmstudio", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(providerId, "amazon-bedrock", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("自定义提供商 ID 不能使用保留名称 openai、ollama、lmstudio 或 amazon-bedrock。");
             Require(txtProviderName.Text, "提供商显示名称");
             Require(txtBaseUrl.Text, "主模型 API Base URL");
             Uri parsed;

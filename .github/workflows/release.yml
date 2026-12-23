@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.5.0)'
+        description: 'Release tag name (e.g. v1.6.0)'
         required: true
         type: string
 
@@ -74,6 +74,8 @@ jobs:
           $tag = '${{ steps.meta.outputs.tag }}'
           $zipPath = "bin\release-assets\Codex-Cli-Profiles-$tag-windows.zip"
           $shaPath = "$zipPath.sha256"
+          $notesPath = "docs\releases\$tag.md"
+          $hasNotes = Test-Path -LiteralPath $notesPath
           $ErrorActionPreference = 'Continue'
           gh release view $tag 2>&1 | Out-Null
           $releaseExists = ($LASTEXITCODE -eq 0)
@@ -81,7 +83,15 @@ jobs:
           if ($releaseExists) {
             gh release upload $tag $zipPath $shaPath --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
+            if ($hasNotes) {
+              gh release edit $tag --title "Codex CLI Profiles $tag" --notes-file $notesPath
+              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            }
           } else {
-            gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --generate-notes
+            if ($hasNotes) {
+              gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --notes-file $notesPath
+            } else {
+              gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --generate-notes
+            }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
           }

@@ -24,7 +24,7 @@
 ## 它能做什么
 
 - **零侵入的 Profile 管理**：所有配置只写入 `<名称>.config.toml`，始终通过 `--profile` 启动。覆盖已有文件时原子替换并自动留一份 `.bak`，桌面端的全局配置原封不动。
-- **官方与第三方接口通吃**：同时支持 **OpenAI 内置提供商** 和 **自定义 OpenAI 兼容接口**（需支持 Responses API）。常用接口和模型可以存进候选库，也支持一键向 `/models` 拉取服务商真实模型列表。
+- **官方、Responses 与 Chat Completions 接口通吃**：同时支持 **OpenAI 内置提供商**、**自定义 OpenAI Responses 接口** 以及 **OpenAI Chat Completions 兼容接口（内置本地桥接）**。针对新版 Codex CLI 移除 `wire_api = "chat"` 的限制，选择 Chat 模式时由本程序自动伴随每个 CLI 窗口托管独立本地协议桥接进程（实时转译流式文本、推理字段与工具调用，关掉配置器不影响对话，CLI 退出自动销毁）。常用接口和模型可存进候选库，也支持一键向 `/models` 拉取服务商真实模型列表。
 - **推理、速度与权限顺手调**：内置模型能力字典，已知型号精准过滤 **推理强度** 与 **响应速度**（自动 / 弹性 / 快速 / 极速），未收录/第三方型号自动解锁通用推理档位，切换型号不兼容时就近自动匹配；支持开关 **Responses WebSocket**；顶部提供 5 档 **启动权限** 并自动检测参数冲突。
 - **开发者 JSON 双向编辑与 TOML 实时预览**：在「主模型」页内置可折叠的带行号代码面板，可直接查看/增量编辑当前配置 JSON、导入导出 `.json` 模板（默认隐藏明文 API Key 防误泄密），并支持通过 `options` 自定义模型列表、推理档位、速度档位及扩展模型能力字典，同时可一键切换查看实时生成的 `<名称>.config.toml` 预览。
 - **贴近 Windows 日常体验**：
@@ -82,7 +82,8 @@ dotnet run --project .\tests\CodexCliProfileManager.Tests.csproj -c Release
 1. 在 **「主模型」** 页给 Profile 起个名字，比如 `daily`（支持英文字母、数字、下划线和连字符）。
 2. 选择提供商模式：
    - **使用现有 Codex 登录**：选「OpenAI 内置提供商」，直接选模型即可。
-   - **接入第三方服务**：选「自定义 OpenAI 兼容接口」，填好服务商的 `API Base URL`、`提供商 ID`、`显示名称` 和 `主模型 ID`。
+   - **接入第三方 Responses 服务**：选「自定义 OpenAI Responses 接口」，填好服务商的 `API Base URL`、`提供商 ID`、`显示名称` 和 `主模型 ID`。
+   - **接入仅支持 `/v1/chat/completions` 的服务**（如 DeepSeek、通义、Kimi、GLM、OpenRouter 等）：选「OpenAI Chat Completions 兼容接口（内置本地桥接）」，填好服务商地址与 Key 即可，启动 CLI 或测试模型时自动桥接。
 3. 填写认证信息：可以直接填 **API Key**（自动按当前 Windows 用户加密），也可以留空并在 **密钥环境变量** 里填已有系统变量名。记不清模型 ID 时，点底部的 **「获取模型列表」** 即可拉取当前接口的可用模型。
 4. 按需选好 **推理强度**、**响应速度** 和顶部的 **启动权限**。
 5. 切到 **「启动与隔离」** 页选好 **CLI 工作目录**，最后点右下角 **「保存并启动 CLI」**。
@@ -133,8 +134,8 @@ dotnet run --project .\tests\CodexCliProfileManager.Tests.csproj -c Release
 <details>
 <summary><b>第三方接口测试报错怎么办？</b></summary>
 
-1. 确认服务商接口兼容 OpenAI **Responses API**（本工具生成的自定义提供商使用 `wire_api = "responses"`）。
-2. 检查 `API Base URL` 是否需要带 `/v1`（点击「获取模型列表」时会自动尝试 `{base}/models` 与 `{base}/v1/models`）。
+1. 若服务商原生支持 OpenAI **Responses API**，选择「自定义 OpenAI Responses 接口」；若服务商仅提供 `/v1/chat/completions` 接口（如 DeepSeek、通义、Kimi、GLM、OpenRouter 等），请切换为 **「OpenAI Chat Completions 兼容接口（内置本地桥接）」**。
+2. 检查 `API Base URL` 是否需要带 `/v1`（点击「获取模型列表」时会自动尝试 `{base}/models` 与 `{base}/v1/models`；Chat 兼容模式会自动探测 `/chat/completions` 与 `/v1/chat/completions`）。
 3. 如果工具调用历史相关报错提示需要 WebSocket，可以尝试在「主模型」页勾选 **「启用 Responses WebSocket」**，或新开会话测试。
 
 </details>

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 
@@ -57,6 +58,7 @@ namespace CodexCliProfileManager
                 TestCancellationSupport(tempRoot);
                 TestReasoningLogicAndMainModelJson(tempRoot);
                 TestAppUpdater(tempRoot);
+                TestChatCompletionsBridgeAndMode(tempRoot);
             }
             finally
             {
@@ -967,8 +969,8 @@ namespace CodexCliProfileManager
 
         private static void TestAppVersionAndFileNameSanitization()
         {
-            Check(AppVersion.FourPart == "1.5.0.0" && AppVersion.Semantic == "1.5.0" &&
-                AppVersion.Display == "v1.5",
+            Check(AppVersion.FourPart == "1.6.0.0" && AppVersion.Semantic == "1.6.0" &&
+                AppVersion.Display == "v1.6",
                 "AppVersion 与程序集版本一致",
                 AppVersion.FourPart + " / " + AppVersion.Semantic + " / " + AppVersion.Display);
 
@@ -1085,8 +1087,8 @@ namespace CodexCliProfileManager
                 {
                     Profile = "dev-json",
                     ProviderModeIndex = 0,
-                    ProviderId = "zayu_api",
-                    ProviderName = "Zayu",
+                    ProviderId = "acme_api",
+                    ProviderName = "Acme",
                     Model = "gpt-6.2-sol",
                     BaseUrl = "https://api.example.com",
                     MainKeyEnv = "MY_KEY",
@@ -1261,6 +1263,264 @@ namespace CodexCliProfileManager
                 new WebException("timed out", WebExceptionStatus.Timeout));
             Check(timeoutEx.Kind == UpdateErrorKind.Timeout,
                 "AppUpdater：超时异常映射为 Timeout 类型");
+        }
+
+        private static void TestChatCompletionsBridgeAndMode(string tempRoot)
+        {
+            // 1. 设置、TOML、JSON、候选库的 Chat Completions 模式往返与向后兼容。
+            var chatSettings = new AppSettings
+            {
+                Profile = "deepseek-chat-test",
+                ProviderModeIndex = AppSettings.ModeCustomChatCompletions,
+                ProviderId = "ds_chat",
+                ProviderName = "DeepSeek Chat",
+                Model = "deepseek-chat",
+                BaseUrl = "https://api.deepseek.com",
+                MainKeyEnv = "DEEPSEEK_API_KEY",
+                SupportsWebSockets = true
+            };
+            string settingsPath = Path.Combine(tempRoot, "chat-settings.txt");
+            SettingsStore.Save(settingsPath, chatSettings);
+            AppSettings loadedSettings = SettingsStore.Load(settingsPath);
+            Check(loadedSettings.ProviderModeIndex == AppSettings.ModeCustomChatCompletions &&
+                loadedSettings.CustomProviderMode && loadedSettings.ChatCompletionsMode,
+                "Chat 模式：SettingsStore 正确读写 ProviderModeIndex=2");
+
+            string toml = TomlGenerator.Build(chatSettings);
+            Check(toml.Contains(TomlGenerator.ChatCompatMarker) &&
+                toml.Contains("wire_api = \"responses\"") &&
+                !toml.Contains("supports_websockets = true"),
+                "Chat 模式：TOML 写入兼容标记与 responses 协议并禁用 WebSocket");
+
+            ManagedProfile parsedProfile;
+            string parseErr;
+            Check(ManagedTomlParser.TryParse(toml, out parsedProfile, out parseErr) &&
+                parsedProfile.ChatCompletionsMode &&
+                parsedProfile.BaseUrl == "https://api.deepseek.com",
+                "Chat 模式：ManagedTomlParser 还原 Chat 模式与真实上游 Base URL", parseErr);
+
+            string exportedJson = MainModelJson.Export(chatSettings, new CustomDropdownOptions(), false);
+            Check(exportedJson.Contains("\"provider_mode\": \"chat\""),
+                "Chat 模式：MainModelJson 导出 provider_mode 为 chat");
+            MainModelJsonApplyResult applied = MainModelJson.Apply(
+                "{\"provider_mode\":\"chat_completions\",\"model\":\"qwen-coder\"}",
+                new AppSettings(), new CustomDropdownOptions());
+            Check(applied.Settings.ChatCompletionsMode && applied.Settings.Model == "qwen-coder",
+                "Chat 模式：MainModelJson 支持 chat / chat_completions 增量映射");
+
+            // 候选 API 库：旧 6 字段兼容 + 新 7 字段保存 Chat 模式。
+            string legacyProvidersPath = Path.Combine(tempRoot, "legacy-providers.dat");
+            File.WriteAllText(legacyProvidersPath,
+                "# Codex CLI Profile Manager provider library v1\r\n" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("old_p")) + "|" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("Old")) + "|" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("m1")) + "|" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("https://old.example.com")) + "|" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("OLD_KEY")) + "|" +
+                Convert.ToBase64String(Encoding.UTF8.GetBytes("")) + "\r\n",
+                Encoding.UTF8);
+            var pstore = new ProviderStore(legacyProvidersPath,
+                Path.Combine(tempRoot, "p-models.json"), Path.Combine(tempRoot, "p-fetched.json"));
+            pstore.Load();
+            Check(pstore.Presets.Count == 1 &&
+                pstore.Presets[0].ProviderModeIndex == AppSettings.ModeCustomResponses,
+                "候选 API 库：旧版 6 字段格式向下兼容为 Responses 模式");
+            pstore.Presets.Add(new ProviderPreset
+            {
+                ProviderId = "ds_chat",
+                DisplayName = "DeepSeek",
+                Model = "deepseek-chat",
+                BaseUrl = "https://api.deepseek.com",
+                KeyEnvironmentName = "DEEPSEEK_API_KEY",
+                ProtectedApiKey = "",
+                ProviderModeIndex = AppSettings.ModeCustomChatCompletions
+            });
+            pstore.Save();
+            var pstoreReloaded = new ProviderStore(legacyProvidersPath,
+                Path.Combine(tempRoot, "p-models.json"), Path.Combine(tempRoot, "p-fetched.json"));
+            pstoreReloaded.Load();
+            ProviderPreset chatPreset = pstoreReloaded.Find("ds_chat", "deepseek-chat");
+            Check(chatPreset != null && chatPreset.ProviderModeIndex == AppSettings.ModeCustomChatCompletions &&
+                chatPreset.ToString().Contains("[Chat]"),
+                "候选 API 库：7 字段完整往返 Chat 模式并展示 [Chat] 标识");
+
+            // 2. 端点候选推导。
+            string[] bareCandidates = ChatCompletionsBridge.BuildChatEndpointCandidates("https://api.deepseek.com");
+            Check(bareCandidates.Length == 2 &&
+                bareCandidates[0] == "https://api.deepseek.com/chat/completions" &&
+                bareCandidates[1] == "https://api.deepseek.com/v1/chat/completions",
+                "Chat 桥接：无路径根域名生成 /chat/completions 与 /v1/chat/completions 候选");
+            string[] v4Candidates = ChatCompletionsBridge.BuildChatEndpointCandidates("https://open.bigmodel.cn/api/paas/v4");
+            Check(v4Candidates.Length == 1 &&
+                v4Candidates[0] == "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+                "Chat 桥接：带版本路径地址不误拼接 /v1");
+            string[] fullCandidates = ChatCompletionsBridge.BuildChatEndpointCandidates("https://x.test/v1/chat/completions");
+            Check(fullCandidates.Length == 1 && fullCandidates[0] == "https://x.test/v1/chat/completions",
+                "Chat 桥接：完整 /chat/completions 地址原样保留");
+
+            // 3. Responses -> Chat Completions 请求翻译（developer 映射、工具调用历史、过滤 web_search/namespace）。
+            string responsesReq = "{" +
+                "\"model\":\"deepseek-chat\",\"stream\":true," +
+                "\"instructions\":\"Top sys\"," +
+                "\"input\":[" +
+                "  {\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"Dev rule\"}]}," +
+                "  {\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"List files\"}]}," +
+                "  {\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}," +
+                "  {\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"README.md\"}" +
+                "]," +
+                "\"tools\":[" +
+                "  {\"type\":\"function\",\"name\":\"exec_command\",\"description\":\"Run shell\",\"parameters\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}}," +
+                "  {\"type\":\"namespace\",\"name\":\"multi_agent_v1\"}," +
+                "  {\"type\":\"web_search\",\"external_web_access\":false}" +
+                "]," +
+                "\"tool_choice\":\"auto\",\"parallel_tool_calls\":true," +
+                "\"reasoning\":{\"effort\":\"high\",\"summary\":\"auto\"}" +
+                "}";
+            ChatCompletionsBridge.ChatTranslationResult translated =
+                ChatCompletionsBridge.TranslateResponsesRequestToChat(responsesReq);
+            Check(translated.ChatRequestJson.Contains("\"role\":\"system\",\"content\":\"Top sys\"") &&
+                translated.ChatRequestJson.Contains("\"role\":\"system\",\"content\":\"Dev rule\"") &&
+                translated.ChatRequestJson.Contains("\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"exec_command\"") &&
+                translated.ChatRequestJson.Contains("\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"README.md\"") &&
+                translated.ChatRequestJson.Contains("\"name\":\"exec_command\"") &&
+                !translated.ChatRequestJson.Contains("web_search") &&
+                !translated.ChatRequestJson.Contains("multi_agent_v1") &&
+                translated.ChatRequestJson.Contains("\"reasoning_effort\":\"high\""),
+                "Chat 桥接：Responses 请求精准翻译为 Chat Completions（消息/工具历史/过滤内置工具/推理强度）",
+                translated.ChatRequestJson);
+
+            // 4. Chat SSE -> Responses SSE 翻译（推理 + 文本 + 流式工具调用 + usage）。
+            string mockChatSse =
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"think1\"}}]}\n\n" +
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n" +
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\"}}]}\n\n" +
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_9\",\"type\":\"function\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n" +
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"exec_command\",\"arguments\":\"\\\"ls\\\"}\"}}]}}]}\n\n" +
+                "data: {\"id\":\"cmpl_1\",\"model\":\"deepseek-r1\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}}\n\n" +
+                "data: [DONE]\n\n";
+            using (var inputStream = new MemoryStream(Encoding.UTF8.GetBytes(mockChatSse)))
+            using (var outStream = new MemoryStream())
+            {
+                ChatCompletionsBridge.TranslateChatSseStreamToResponses(inputStream, outStream, "deepseek-r1");
+                string sseOut = Encoding.UTF8.GetString(outStream.ToArray());
+                Check(sseOut.Contains("event: response.created") &&
+                    sseOut.Contains("event: response.reasoning_summary_text.delta") &&
+                    sseOut.Contains("\"delta\":\"think1\"") &&
+                    sseOut.Contains("event: response.output_text.delta") &&
+                    sseOut.Contains("\"text\":\"Hello world\"") &&
+                    sseOut.Contains("\"type\":\"function_call\"") &&
+                    sseOut.Contains("\"name\":\"exec_command\"") &&
+                    !sseOut.Contains("exec_commandexec_command") &&
+                    sseOut.Contains("\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"") &&
+                    sseOut.Contains("event: response.completed") &&
+                    sseOut.Contains("\"total_tokens\":20"),
+                    "Chat 桥接：流式 SSE 准确翻译推理、文本、分片工具调用与用量统计");
+            }
+
+            // 5. 本地回环 HTTP 桥接实测（Mock Chat Completions 服务端 -> ChatCompletionsBridge -> Responses 客户端）。
+            var mockUpstream = new TcpListener(IPAddress.Loopback, 0);
+            mockUpstream.Start();
+            int upstreamPort = ((IPEndPoint)mockUpstream.LocalEndpoint).Port;
+            string capturedUpstreamPath = "";
+            string capturedUpstreamAuth = "";
+            string capturedUpstreamBody = "";
+            var upstreamThread = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    using (TcpClient c = mockUpstream.AcceptTcpClient())
+                    using (NetworkStream s = c.GetStream())
+                    {
+                        var ms = new MemoryStream();
+                        byte[] buf = new byte[4096];
+                        int headerEnd = -1;
+                        while (headerEnd < 0)
+                        {
+                            int n = s.Read(buf, 0, buf.Length);
+                            if (n <= 0) break;
+                            ms.Write(buf, 0, n);
+                            string hdr = Encoding.ASCII.GetString(ms.ToArray());
+                            headerEnd = hdr.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                        }
+                        byte[] all = ms.ToArray();
+                        string headerStr = Encoding.ASCII.GetString(all, 0, headerEnd);
+                        string[] lines = headerStr.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                        if (lines.Length > 0) capturedUpstreamPath = lines[0];
+                        int cl = 0;
+                        foreach (string l in lines)
+                        {
+                            if (l.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                                capturedUpstreamAuth = l.Substring("Authorization:".Length).Trim();
+                            if (l.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                Int32.TryParse(l.Substring("Content-Length:".Length).Trim(), out cl);
+                        }
+                        int bodyStart = headerEnd + 4;
+                        while ((ms.Length - bodyStart) < cl)
+                        {
+                            int n = s.Read(buf, 0, buf.Length);
+                            if (n <= 0) break;
+                            ms.Write(buf, 0, n);
+                        }
+                        all = ms.ToArray();
+                        capturedUpstreamBody = Encoding.UTF8.GetString(all, bodyStart,
+                            Math.Min(cl, all.Length - bodyStart));
+
+                        string bodySse =
+                            "data: {\"id\":\"c1\",\"model\":\"mock-chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"BRIDGE_OK\"}}]}\n\n" +
+                            "data: [DONE]\n\n";
+                        byte[] bodyBytes = Encoding.UTF8.GetBytes(bodySse);
+                        byte[] respHdr = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: " +
+                            bodyBytes.Length + "\r\nConnection: close\r\n\r\n");
+                        s.Write(respHdr, 0, respHdr.Length);
+                        s.Write(bodyBytes, 0, bodyBytes.Length);
+                        s.Flush();
+                    }
+                }
+                catch { }
+            });
+            upstreamThread.IsBackground = true;
+            upstreamThread.Start();
+
+            try
+            {
+                using (var bridge = new ChatCompletionsBridge("http://127.0.0.1:" + upstreamPort + "/v1", "sk-bridge-test"))
+                {
+                    var req = (HttpWebRequest)WebRequest.Create(bridge.LocalBaseUrl + "/responses");
+                    req.Method = "POST";
+                    req.ContentType = "application/json";
+                    req.Timeout = 10000;
+                    byte[] payload = Encoding.UTF8.GetBytes(
+                        "{\"model\":\"mock-chat\",\"stream\":true,\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"}]}]}");
+                    using (Stream rs = req.GetRequestStream()) rs.Write(payload, 0, payload.Length);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string bridgeOutput = reader.ReadToEnd();
+                        upstreamThread.Join(3000);
+                        Check(capturedUpstreamPath.StartsWith("POST /v1/chat/completions", StringComparison.Ordinal) &&
+                            capturedUpstreamAuth == "Bearer sk-bridge-test" &&
+                            capturedUpstreamBody.Contains("\"messages\"") &&
+                            bridgeOutput.Contains("\"delta\":\"BRIDGE_OK\"") &&
+                            bridgeOutput.Contains("event: response.completed"),
+                            "Chat 桥接：完整本地 HTTP 回环转发与 SSE 响应通过");
+                    }
+                }
+            }
+            finally
+            {
+                try { mockUpstream.Stop(); }
+                catch { }
+            }
+
+            // 6. 伴随启动脚本包含 --bridge 与 -c base_url 覆盖。
+            string script = CodexLauncher.BuildChatBridgeLaunchScript(
+                "C:\\codex\\codex.exe", "my-chat", "C:\\work", "ds_chat",
+                new List<string> { "--profile", "my-chat", "--no-alt-screen" });
+            Check(script.Contains("--bridge --parent-pid") &&
+                script.Contains("model_providers.ds_chat.base_url=") &&
+                script.Contains("Stop-Process -Id $bridgeProc.Id"),
+                "Chat 桥接：独立托管启动脚本包含父进程监控与退出自动回收");
         }
 
         private static void TryExpectFailure(Action action, string name)

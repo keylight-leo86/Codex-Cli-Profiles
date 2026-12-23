@@ -7,8 +7,14 @@ namespace CodexCliProfileManager
     internal static class Program
     {
         [STAThread]
-        private static void Main()
+        private static int Main(string[] args)
         {
+            if (args != null && args.Length > 0 &&
+                String.Equals(args[0], "--bridge", StringComparison.OrdinalIgnoreCase))
+            {
+                return ChatCompletionsBridge.RunCompanionProcess(args);
+            }
+
             AppUpdater.CleanupOldBinary();
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
@@ -24,6 +30,7 @@ namespace CodexCliProfileManager
                 ReportCrash(e.ExceptionObject as Exception);
             };
             Application.Run(new MainForm());
+            return 0;
         }
 
         private static void ReportCrash(Exception ex)

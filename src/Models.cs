@@ -12,19 +12,25 @@ namespace CodexCliProfileManager
         public string BaseUrl;
         public string KeyEnvironmentName;
         public string ProtectedApiKey;
+        public int ProviderModeIndex = AppSettings.ModeCustomResponses;
 
         public override string ToString()
         {
             string name = String.IsNullOrWhiteSpace(DisplayName) ? ProviderId : DisplayName;
-            return name + "  ·  " + Model;
+            string badge = ProviderModeIndex == AppSettings.ModeCustomChatCompletions ? " [Chat]" : "";
+            return name + badge + "  ·  " + Model;
         }
     }
 
     /// <summary>程序当前全部设置。MainForm 负责与控件互转，存储层负责序列化。</summary>
     internal sealed class AppSettings
     {
+        public const int ModeCustomResponses = 0;
+        public const int ModeOpenAiBuiltIn = 1;
+        public const int ModeCustomChatCompletions = 2;
+
         public string Profile = "cli-managed";
-        public int ProviderModeIndex = 0;
+        public int ProviderModeIndex = ModeCustomResponses;
         public string ProviderId = "cli_provider";
         public string ProviderName = "DeepSeek API";
         public string Model = "deepseek-v4-flash";
@@ -49,7 +55,16 @@ namespace CodexCliProfileManager
 
         public bool CustomProviderMode
         {
-            get { return ProviderModeIndex == 0; }
+            get
+            {
+                return ProviderModeIndex == ModeCustomResponses ||
+                    ProviderModeIndex == ModeCustomChatCompletions;
+            }
+        }
+
+        public bool ChatCompletionsMode
+        {
+            get { return ProviderModeIndex == ModeCustomChatCompletions; }
         }
     }
 
@@ -98,5 +113,6 @@ namespace CodexCliProfileManager
         public string ProviderName = "";
         public string BaseUrl = "";
         public string EnvKey = "";
+        public bool ChatCompletionsMode = false;
     }
 }

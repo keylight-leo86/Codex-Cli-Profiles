@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
@@ -202,6 +203,8 @@ namespace CodexCliProfileManager
         /// <summary>
         /// 在新的 PowerShell 窗口中启动 codex。sessionArguments 为可选的会话子命令
         /// （resume &lt;id&gt; / fork &lt;id&gt; / resume --last）；sessionCwd 为会话原工作目录。
+        /// 若启用 Chat Completions 兼容模式，会在该 PowerShell 窗口内自动托管一个隐藏伴随桥接进程，
+        /// 关掉配置器主界面不受影响，CLI 窗口关闭时自动回收。
         /// </summary>
         public static void Launch(AppSettings settings, string modelCatalogPath,
             IList<string> sessionArguments, string sessionCwd)
@@ -210,10 +213,11 @@ namespace CodexCliProfileManager
             string profile = settings.Profile.Trim();
             string workDir = ResolveSessionWorkDir(sessionCwd, settings.WorkDir);
             List<string> launchArguments = BuildLaunchArguments(settings, sessionArguments);
-            string command =
-                "$host.UI.RawUI.WindowTitle = 'Codex CLI - " + PsSingle(profile) + "'; " +
-                "Set-Location -LiteralPath '" + PsSingle(workDir) + "'; " +
-                "& '" + PsSingle(codex) + "' " + BuildPowerShellArguments(launchArguments);
+            string command = settings.ChatCompletionsMode
+                ? BuildChatBridgeLaunchScript(codex, profile, workDir, settings.ProviderId.Trim(), launchArguments)
+                : "$host.UI.RawUI.WindowTitle = 'Codex CLI - " + PsSingle(profile) + "'; " +
+                  "Set-Location -LiteralPath '" + PsSingle(workDir) + "'; " +
+                  "& '" + PsSingle(codex) + "' " + BuildPowerShellArguments(launchArguments);
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
             var psi = new ProcessStartInfo();
             psi.FileName = "powershell.exe";
@@ -223,9 +227,55 @@ namespace CodexCliProfileManager
             psi.WindowStyle = ProcessWindowStyle.Normal;
             psi.WorkingDirectory = workDir;
             ApplyChildEnvironment(psi, settings, modelCatalogPath);
+            if (settings.ChatCompletionsMode)
+            {
+                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamEnvName] = (settings.BaseUrl ?? "").Trim();
+                psi.EnvironmentVariables[ChatCompletionsBridge.KeyEnvPointerName] =
+                    TomlGenerator.GetEffectiveMainKeyEnvName(settings);
+            }
             using (Process.Start(psi))
             {
             }
+        }
+
+        internal static string BuildChatBridgeLaunchScript(string codexExe, string profile, string workDir,
+            string providerId, List<string> launchArguments)
+        {
+            string selfExe = Assembly.GetExecutingAssembly().Location;
+            string preArgs = BuildPowerShellArguments(launchArguments.GetRange(0, Math.Min(2, launchArguments.Count)));
+            string postArgs = launchArguments.Count > 2
+                ? BuildPowerShellArguments(launchArguments.GetRange(2, launchArguments.Count - 2))
+                : "";
+
+            var sb = new StringBuilder();
+            sb.Append("$host.UI.RawUI.WindowTitle = 'Codex CLI - ").Append(PsSingle(profile)).Append(" [Chat Bridge]'; ");
+            sb.Append("Set-Location -LiteralPath '").Append(PsSingle(workDir)).Append("'; ");
+            sb.Append("$bridgePortFile = Join-Path $env:TEMP ('ccpm-bridge-' + [Guid]::NewGuid().ToString('N') + '.port'); ");
+            sb.Append("$bp = New-Object System.Diagnostics.ProcessStartInfo; ");
+            sb.Append("$bp.FileName = '").Append(PsSingle(selfExe)).Append("'; ");
+            sb.Append("$bp.Arguments = '--bridge --parent-pid ' + $PID + ' --port-file \"' + $bridgePortFile + '\"'; ");
+            sb.Append("$bp.UseShellExecute = $false; $bp.CreateNoWindow = $true; ");
+            sb.Append("$bridgeProc = [System.Diagnostics.Process]::Start($bp); ");
+            sb.Append("try { ");
+            sb.Append("$bridgePort = ''; ");
+            sb.Append("for ($i = 0; $i -lt 100; $i++) { ");
+            sb.Append("if (Test-Path -LiteralPath $bridgePortFile) { $bridgePort = (Get-Content -LiteralPath $bridgePortFile -Raw -ErrorAction SilentlyContinue).Trim(); if ($bridgePort.Length -gt 0) { break } } ");
+            sb.Append("if ($bridgeProc.HasExited) { throw '内置 Chat Completions 桥接进程启动失败。' } ");
+            sb.Append("Start-Sleep -Milliseconds 50 ");
+            sb.Append("} ");
+            sb.Append("Remove-Item -LiteralPath $bridgePortFile -Force -ErrorAction SilentlyContinue; ");
+            sb.Append("if (-not $bridgePort) { throw '内置 Chat Completions 桥接启动超时。' } ");
+            sb.Append("Write-Host ('[Chat Bridge] http://127.0.0.1:' + $bridgePort + '/v1 -> ' + $env:CODEX_CLI_PM_BRIDGE_UPSTREAM) -ForegroundColor DarkCyan; ");
+            sb.Append("$bridgeOverride = 'model_providers.").Append(PsSingle(providerId))
+                .Append(".base_url=\"http://127.0.0.1:' + $bridgePort + '/v1\"'; ");
+            sb.Append("& '").Append(PsSingle(codexExe)).Append("' ").Append(preArgs)
+                .Append(" '-c' $bridgeOverride");
+            if (postArgs.Length > 0) sb.Append(' ').Append(postArgs);
+            sb.Append("; } finally { ");
+            sb.Append("Remove-Item -LiteralPath $bridgePortFile -Force -ErrorAction SilentlyContinue; ");
+            sb.Append("if ($bridgeProc -and -not $bridgeProc.HasExited) { Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue } ");
+            sb.Append("}");
+            return sb.ToString();
         }
 
         private static ProcessStartInfo CreateSessionStartInfo(AppSettings settings,
@@ -418,46 +468,68 @@ namespace CodexCliProfileManager
         {
             cancellationToken.ThrowIfCancellationRequested();
             string codex = FindCodexExe(settings.CodexPath);
-            var psi = new ProcessStartInfo();
-            psi.FileName = codex;
-            psi.Arguments = "exec --profile " + QuoteArg(settings.Profile.Trim()) +
-                " -s read-only --skip-git-repo-check --ephemeral --color never " +
-                QuoteArg("只回复 CONFIG_OK，不要调用任何工具。");
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            ConfigureUtf8Capture(psi);
-            psi.RedirectStandardInput = true;
-            psi.WorkingDirectory = settings.WorkDir.Trim();
-            ApplyChildEnvironment(psi, settings, modelCatalogPath);
-            using (var process = Process.Start(psi))
-            using (cancellationToken.Register(delegate { TryKillProcess(process); }))
+            ChatCompletionsBridge bridge = null;
+            try
             {
-                process.StandardInput.Close();
-                var output = process.StandardOutput.ReadToEndAsync();
-                var error = process.StandardError.ReadToEndAsync();
-                bool exited = process.WaitForExit(30000);
-                if (cancellationToken.IsCancellationRequested)
+                string overridePart = "";
+                if (settings.ChatCompletionsMode)
                 {
-                    TryKillProcess(process);
-                    throw new OperationCanceledException(cancellationToken);
+                    string keyEnv = TomlGenerator.GetEffectiveMainKeyEnvName(settings);
+                    string effectiveKey = !String.IsNullOrWhiteSpace(settings.MainApiKey)
+                        ? settings.MainApiKey
+                        : (Environment.GetEnvironmentVariable(keyEnv) ?? "");
+                    bridge = new ChatCompletionsBridge(settings.BaseUrl, effectiveKey);
+                    overridePart = " -c " + QuoteArg(
+                        "model_providers." + settings.ProviderId.Trim() + ".base_url=" +
+                        TomlGenerator.TomlString(bridge.LocalBaseUrl));
                 }
-                if (!exited)
+
+                var psi = new ProcessStartInfo();
+                psi.FileName = codex;
+                psi.Arguments = "exec --profile " + QuoteArg(settings.Profile.Trim()) +
+                    overridePart +
+                    " -s read-only --skip-git-repo-check --ephemeral --color never " +
+                    QuoteArg("只回复 CONFIG_OK，不要调用任何工具。");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                ConfigureUtf8Capture(psi);
+                psi.RedirectStandardInput = true;
+                psi.WorkingDirectory = settings.WorkDir.Trim();
+                ApplyChildEnvironment(psi, settings, modelCatalogPath);
+                using (var process = Process.Start(psi))
+                using (cancellationToken.Register(delegate { TryKillProcess(process); }))
                 {
-                    TryKillProcess(process);
-                    throw new TimeoutException("Codex 配置验证超过 30 秒。");
+                    process.StandardInput.Close();
+                    var output = process.StandardOutput.ReadToEndAsync();
+                    var error = process.StandardError.ReadToEndAsync();
+                    bool exited = process.WaitForExit(30000);
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        TryKillProcess(process);
+                        throw new OperationCanceledException(cancellationToken);
+                    }
+                    if (!exited)
+                    {
+                        TryKillProcess(process);
+                        throw new TimeoutException("Codex 配置验证超过 30 秒。");
+                    }
+                    string stdoutText = output.Wait(5000) ? output.Result : "";
+                    string stderrText = error.Wait(5000) ? error.Result : "";
+                    string combined = (stdoutText + "\r\n" + stderrText).Trim();
+                    if (process.ExitCode != 0)
+                    {
+                        string hint = settings.CustomProviderMode && !settings.ChatCompletionsMode &&
+                            combined.IndexOf("function_call_output requires call_id", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? "第三方接口拒绝了工具历史。请先尝试新建会话；若该接口支持 Responses WebSocket，可勾选「启用 Responses WebSocket」后再试。\r\n\r\n"
+                            : "";
+                        throw new InvalidOperationException(hint + "Codex 返回退出码 " + process.ExitCode + "：\r\n\r\n" + combined);
+                    }
+                    return combined;
                 }
-                string stdoutText = output.Wait(5000) ? output.Result : "";
-                string stderrText = error.Wait(5000) ? error.Result : "";
-                string combined = (stdoutText + "\r\n" + stderrText).Trim();
-                if (process.ExitCode != 0)
-                {
-                    string hint = settings.CustomProviderMode &&
-                        combined.IndexOf("function_call_output requires call_id", StringComparison.OrdinalIgnoreCase) >= 0
-                        ? "第三方接口拒绝了工具历史。请先尝试新建会话；若该接口支持 Responses WebSocket，可勾选「启用 Responses WebSocket」后再试。\r\n\r\n"
-                        : "";
-                    throw new InvalidOperationException(hint + "Codex 返回退出码 " + process.ExitCode + "：\r\n\r\n" + combined);
-                }
-                return combined;
+            }
+            finally
+            {
+                if (bridge != null) bridge.Dispose();
             }
         }
 

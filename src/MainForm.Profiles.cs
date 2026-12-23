@@ -170,7 +170,9 @@ namespace CodexCliProfileManager
 
             if (parsed.HasProviderSection)
             {
-                cmbProviderMode.SelectedIndex = 0;
+                cmbProviderMode.SelectedIndex = parsed.ChatCompletionsMode
+                    ? AppSettings.ModeCustomChatCompletions
+                    : AppSettings.ModeCustomResponses;
                 txtProviderId.Text = parsed.ProviderSectionId;
                 txtProviderName.Text = parsed.ProviderName;
                 txtBaseUrl.Text = parsed.BaseUrl;

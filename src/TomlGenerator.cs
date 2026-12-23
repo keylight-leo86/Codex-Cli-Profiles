@@ -10,6 +10,7 @@ namespace CodexCliProfileManager
     {
         public const string ManagedMarker = "# Managed by Codex CLI Profile Manager";
         internal const string ModelDefaultReasoningMarker = "# CodexCliProfileManager: use model default reasoning";
+        internal const string ChatCompatMarker = "# CodexCliProfileManager: compat_mode = chat_completions";
 
         public static string Build(AppSettings s, string apiCatalogPath = null)
         {
@@ -19,6 +20,8 @@ namespace CodexCliProfileManager
             var sb = new StringBuilder();
             sb.AppendLine(ManagedMarker);
             sb.AppendLine("# This file is CLI-only. Launch with: codex --profile " + s.Profile);
+            if (s.ChatCompletionsMode)
+                sb.AppendLine(ChatCompatMarker);
             sb.AppendLine();
             sb.AppendLine("model = " + TomlString(s.Model ?? ""));
             sb.AppendLine("model_provider = " + TomlString(
@@ -47,7 +50,8 @@ namespace CodexCliProfileManager
                 sb.AppendLine("base_url = " + TomlString(s.BaseUrl ?? ""));
                 sb.AppendLine("env_key = " + TomlString(GetEffectiveMainKeyEnvName(s)));
                 sb.AppendLine("wire_api = \"responses\"");
-                if (s.SupportsWebSockets) sb.AppendLine("supports_websockets = true");
+                if (s.SupportsWebSockets && !s.ChatCompletionsMode)
+                    sb.AppendLine("supports_websockets = true");
                 sb.AppendLine("request_max_retries = 4");
                 sb.AppendLine("stream_max_retries = 5");
                 sb.AppendLine("stream_idle_timeout_ms = 300000");
@@ -135,6 +139,7 @@ namespace CodexCliProfileManager
             {
                 string line = rawLine.Trim();
                 if (section.Length == 0 && line == TomlGenerator.ModelDefaultReasoningMarker) usesModelDefault = true;
+                if (section.Length == 0 && line == TomlGenerator.ChatCompatMarker) profile.ChatCompletionsMode = true;
                 if (line.Length == 0 || line.StartsWith("#", StringComparison.Ordinal)) continue;
 
                 Match sectionMatch = SectionRegex.Match(line);

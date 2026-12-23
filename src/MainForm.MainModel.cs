@@ -36,7 +36,7 @@ namespace CodexCliProfileManager
             form.Controls.Add(lblProfilePath, 1, 2);
 
             AddSection(form, "模型与提供商", 3);
-            cmbSavedProvider = new ComboBox();
+            cmbSavedProvider = new NoWheelComboBox();
             cmbSavedProvider.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbSavedProvider.SelectedIndexChanged += delegate { SavedProviderChanged(); };
             var btnSaveProvider = MakeButton("保存 API/模型", AccentSurface, Accent, 108);
@@ -47,24 +47,25 @@ namespace CodexCliProfileManager
                 MakeInlineFieldRow(cmbSavedProvider, btnSaveProvider, btnDeleteProvider),
                 "将常用的第三方接口、模型与加密 Key 存为模板，方便一键切换。", 4);
 
-            cmbProviderMode = new ComboBox();
+            cmbProviderMode = new NoWheelComboBox();
             cmbProviderMode.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbProviderMode.Items.Add("自定义 OpenAI 兼容接口");
+            cmbProviderMode.Items.Add("自定义 OpenAI Responses 接口");
             cmbProviderMode.Items.Add("OpenAI 内置提供商");
-            cmbProviderMode.SelectedIndex = 0;
+            cmbProviderMode.Items.Add("OpenAI Chat Completions 兼容接口（内置本地桥接）");
+            cmbProviderMode.SelectedIndex = AppSettings.ModeCustomResponses;
             cmbProviderMode.SelectedIndexChanged += delegate
             {
-                if (!refreshingProviders && cmbProviderMode.SelectedIndex != 0 &&
+                if (!refreshingProviders && !IsCustomProviderSelected() &&
                     cmbSavedProvider != null && cmbSavedProvider.SelectedIndex > 0)
                     cmbSavedProvider.SelectedIndex = 0;
                 UpdateEnabledState();
                 RefreshModelChoices();
                 OnMainModelFieldChanged();
             };
-            AddRow(form, "提供商模式", cmbProviderMode,
-                "使用官方登录选「OpenAI 内置提供商」；接入中转站或第三方服务选「自定义 OpenAI 兼容接口」。", 5);
+            lblProviderModeHint = AddRow(form, "提供商模式", cmbProviderMode,
+                "直连兼容 OpenAI Responses API 的第三方中转站或自建服务（原生协议，功能最完整，无额外代理层）。", 5);
 
-            cmbModel = new ComboBox
+            cmbModel = new NoWheelComboBox
             {
                 AccessibleName = "主模型 ID",
                 DropDownStyle = ComboBoxStyle.DropDown,
@@ -80,20 +81,19 @@ namespace CodexCliProfileManager
                 RefreshModelChoices();
                 OnMainModelFieldChanged();
             };
-            AddRow(form, "API Base URL", txtBaseUrl,
+            lblBaseUrlHint = AddRow(form, "API Base URL", txtBaseUrl,
                 "需兼容 OpenAI Responses API；填服务商给出的根地址或以 /v1 结尾的地址。", 7);
 
             var apiKeyPanel = new TableLayoutPanel();
             apiKeyPanel.ColumnCount = 2;
             apiKeyPanel.RowCount = 1;
             apiKeyPanel.Dock = DockStyle.Top;
-            apiKeyPanel.Height = 30;
-            apiKeyPanel.MinimumSize = new Size(0, 30);
-            apiKeyPanel.MaximumSize = new Size(0, 30);
-            apiKeyPanel.Margin = new Padding(0, 1, 0, 1);
+            apiKeyPanel.AutoSize = true;
+            apiKeyPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            apiKeyPanel.Margin = new Padding(0, 1, 0, 2);
             apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86F));
-            apiKeyPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            apiKeyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             txtMainApiKey = MakeTextBox("");
             txtMainApiKey.Dock = DockStyle.None;
             txtMainApiKey.Anchor = AnchorStyles.Left | AnchorStyles.Right;
@@ -138,7 +138,7 @@ namespace CodexCliProfileManager
                 "仅用于候选列表与配置展示，方便自己区分不同服务商。", 11);
 
             AddSection(form, "推理、速度与传输", 12);
-            cmbReasoning = new ComboBox();
+            cmbReasoning = new NoWheelComboBox();
             cmbReasoning.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbReasoning.AccessibleName = "推理强度";
             cmbReasoning.SelectedIndexChanged += delegate
@@ -152,7 +152,7 @@ namespace CodexCliProfileManager
             AddRow(form, "推理强度", cmbReasoning,
                 "已知型号按官方能力过滤，未收录/第三方型号提供通用档位；切换型号不兼容时会自动就近匹配，不会留空报错。", 13);
 
-            cmbServiceTier = new ComboBox();
+            cmbServiceTier = new NoWheelComboBox();
             cmbServiceTier.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbServiceTier.AccessibleName = "响应速度";
             cmbServiceTier.SelectedIndexChanged += delegate
@@ -731,12 +731,44 @@ namespace CodexCliProfileManager
             lblJsonFeedback.Text = message;
         }
 
+        private void UpdateProviderModeHints()
+        {
+            if (cmbProviderMode == null) return;
+            int mode = cmbProviderMode.SelectedIndex;
+            if (lblProviderModeHint != null)
+            {
+                if (mode == AppSettings.ModeCustomChatCompletions)
+                {
+                    lblProviderModeHint.Text =
+                        "兼容仅支持 /v1/chat/completions 的第三方服务（如 DeepSeek、通义、Kimi、GLM、OpenRouter 等）。" +
+                        "启动 CLI 时自动托管独立本地桥接进程实时转译为 Responses 协议（关掉配置器不影响对话，CLI 退出自动回收）。" +
+                        "代价：不支持 WebSocket 与 Responses 专属内置工具（如 web_search）。";
+                }
+                else if (mode == AppSettings.ModeOpenAiBuiltIn)
+                {
+                    lblProviderModeHint.Text =
+                        "使用官方 Codex 登录态（codex login），无需手动填写 API Base URL 与 API Key。";
+                }
+                else
+                {
+                    lblProviderModeHint.Text =
+                        "直连原生支持 OpenAI Responses API 的第三方中转站或自建服务（零代理层，支持 WebSocket 与全部原生特性）。";
+                }
+            }
+            if (lblBaseUrlHint != null)
+            {
+                lblBaseUrlHint.Text = mode == AppSettings.ModeCustomChatCompletions
+                    ? "填服务商的根地址或 /v1 地址（如 https://api.deepseek.com、https://openrouter.ai/api/v1），也可直接填到 /chat/completions。"
+                    : "需兼容 OpenAI Responses API；填服务商给出的根地址或以 /v1 结尾的地址。";
+            }
+        }
+
         // ---------- 模型下拉与智能推理联动 ----------
 
         private void RefreshModelChoices()
         {
             if (cmbModel == null || txtProviderId == null || txtBaseUrl == null) return;
-            string[] models = cmbProviderMode.SelectedIndex == 0
+            string[] models = IsCustomProviderSelected()
                 ? CodexModelCatalog.MergeCustomModels(
                     providerStore.GetFetchedModelIds(txtProviderId.Text, txtBaseUrl.Text))
                 : CodexModelCatalog.ListModelIds();
@@ -868,7 +900,7 @@ namespace CodexCliProfileManager
                 Text = "启动权限", Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
                 TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill
             };
-            cmbLaunchPermissions = new ComboBox
+            cmbLaunchPermissions = new NoWheelComboBox
             {
                 AccessibleName = "启动权限", DropDownStyle = ComboBoxStyle.DropDownList,
                 Width = 226, Anchor = AnchorStyles.Left
@@ -909,7 +941,8 @@ namespace CodexCliProfileManager
             var preset = cmbSavedProvider.SelectedItem as ProviderPreset;
             if (preset == null) return;
 
-            cmbProviderMode.SelectedIndex = 0;
+            cmbProviderMode.SelectedIndex = preset.ProviderModeIndex == AppSettings.ModeCustomChatCompletions
+                ? AppSettings.ModeCustomChatCompletions : AppSettings.ModeCustomResponses;
             txtProviderId.Text = preset.ProviderId;
             txtProviderName.Text = preset.DisplayName;
             cmbModel.Text = preset.Model;
@@ -943,7 +976,7 @@ namespace CodexCliProfileManager
         {
             try
             {
-                if (cmbProviderMode.SelectedIndex != 0)
+                if (!IsCustomProviderSelected())
                     throw new InvalidOperationException("OpenAI 内置提供商不需要保存到第三方 API 候选库。");
                 ValidateProviderFields();
                 Require(cmbModel.Text, "主模型 ID");
@@ -975,6 +1008,7 @@ namespace CodexCliProfileManager
                 preset.KeyEnvironmentName = txtMainKeyEnv.Text.Trim();
                 preset.ProtectedApiKey = String.IsNullOrWhiteSpace(txtMainApiKey.Text)
                     ? "" : Crypto.ProtectSecret(txtMainApiKey.Text);
+                preset.ProviderModeIndex = cmbProviderMode.SelectedIndex;
 
                 ProviderStore.Sort(providerStore.Presets);
                 providerStore.Save();
@@ -986,6 +1020,14 @@ namespace CodexCliProfileManager
             {
                 lblStatus.Text = "候选 API 保存失败：" + ex.Message;
                 MessageBox.Show(ex.Message, "无法保存候选 API", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (txtProviderId != null && ex.Message != null &&
+                    ex.Message.IndexOf("提供商 ID", StringComparison.Ordinal) >= 0)
+                {
+                    var scrollPanel = FindScrollHost(txtProviderId) as StableScrollPanel;
+                    if (scrollPanel != null) scrollPanel.EnsureVisible(txtProviderId);
+                    txtProviderId.Focus();
+                    txtProviderId.SelectAll();
+                }
             }
         }
 

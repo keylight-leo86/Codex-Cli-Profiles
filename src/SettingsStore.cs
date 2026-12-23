@@ -22,7 +22,7 @@ namespace CodexCliProfileManager
             if (values.TryGetValue("providerMode", out value))
             {
                 int parsed;
-                if (Int32.TryParse(value, out parsed) && parsed >= 0 && parsed <= 1)
+                if (Int32.TryParse(value, out parsed) && parsed >= 0 && parsed <= 2)
                     settings.ProviderModeIndex = parsed;
             }
             if (values.TryGetValue("providerId", out value)) settings.ProviderId = value;

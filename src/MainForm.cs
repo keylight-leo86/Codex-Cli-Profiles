@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Globalization;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -66,6 +67,8 @@ namespace CodexCliProfileManager
         private TextBox txtProfile;
         private ComboBox cmbSavedProvider;
         private ComboBox cmbProviderMode;
+        private Label lblProviderModeHint;
+        private Label lblBaseUrlHint;
         private TextBox txtProviderId;
         private TextBox txtProviderName;
         private ComboBox cmbModel;
@@ -246,7 +249,7 @@ namespace CodexCliProfileManager
             var versionLabel = new Label
             {
                 Text = version, ForeColor = Muted, AutoSize = true,
-                Margin = new Padding(0, 6, 0, 0)
+                Margin = new Padding(0, 6, 4, 0)
             };
             var headerTips = new ToolTip();
             headerTips.SetToolTip(btnUpdateAvailable, "发现新版本，点击查看更新说明并后台更新");
@@ -563,7 +566,7 @@ namespace CodexCliProfileManager
             bool taskStarted = false;
             try
             {
-                if (cmbProviderMode.SelectedIndex != 0)
+                if (!IsCustomProviderSelected())
                 {
                     RefreshModelChoices();
                     lblStatus.Text = "已载入内置模型列表（" + cmbModel.Items.Count + " 个型号）。";
@@ -742,6 +745,7 @@ namespace CodexCliProfileManager
                 AppSettings settings = CaptureSettings();
                 CodexLauncher.Launch(settings, modelCatalogPath);
                 lblStatus.Text = "已启动 Codex CLI（Profile：" + settings.Profile.Trim() +
+                    (settings.ChatCompletionsMode ? "，Chat 本地桥接" : "") +
                     "，权限：" + settings.LaunchPermissions.DisplayName +
                     (settings.NoAltScreen ? "，中文输入兼容" : "") +
                     (settings.SessionIsolationEnabled ? "，会话隔离" : "") + "）" +
@@ -902,10 +906,53 @@ namespace CodexCliProfileManager
 
         private sealed class StableScrollPanel : Panel
         {
+            private bool allowScrollToControl;
+
             protected override Point ScrollToControl(Control activeControl)
             {
+                if (allowScrollToControl) return base.ScrollToControl(activeControl);
                 // 避免切换折叠区或内部视图时，WinForms 因焦点/布局变化强制把滚动条拉回顶部。
                 return DisplayRectangle.Location;
+            }
+
+            public void EnsureVisible(Control target)
+            {
+                if (target == null) return;
+                allowScrollToControl = true;
+                try { ScrollControlIntoView(target); }
+                finally { allowScrollToControl = false; }
+            }
+        }
+
+        /// <summary>
+        /// 防止收起状态下滚轮误触切换选项：列表未展开时把 WM_MOUSEWHEEL 透传给外层滚动容器，
+        /// 展开后仍可正常用滚轮浏览下拉项。
+        /// </summary>
+        private sealed class NoWheelComboBox : ComboBox
+        {
+            private const int WmMouseWheel = 0x020A;
+
+            [DllImport("user32.dll")]
+            private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmMouseWheel && !DroppedDown)
+                {
+                    Control target = Parent;
+                    while (target != null)
+                    {
+                        var scrollable = target as ScrollableControl;
+                        if (scrollable != null && scrollable.AutoScroll && scrollable.IsHandleCreated)
+                        {
+                            SendMessage(scrollable.Handle, m.Msg, m.WParam, m.LParam);
+                            return;
+                        }
+                        target = target.Parent;
+                    }
+                    return;
+                }
+                base.WndProc(ref m);
             }
         }
 
@@ -938,7 +985,7 @@ namespace CodexCliProfileManager
         }
 
         /// <summary>
-        /// 单行输入框 + 右侧操作按钮组合容器，统一 30px 高度并使输入框与按钮垂直齐平。
+        /// 单行输入框/下拉框 + 右侧操作按钮组合容器，按内容与 DPI 自适应行高，避免高缩放下裁切下方提示语。
         /// </summary>
         private static TableLayoutPanel MakeInlineFieldRow(Control fieldControl, params Button[] actionButtons)
         {
@@ -946,12 +993,11 @@ namespace CodexCliProfileManager
             row.ColumnCount = 1 + actionButtons.Length;
             row.RowCount = 1;
             row.Dock = DockStyle.Top;
-            row.Height = 30;
-            row.MinimumSize = new Size(0, 30);
-            row.MaximumSize = new Size(0, 30);
-            row.Margin = new Padding(0, 1, 0, 1);
+            row.AutoSize = true;
+            row.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            row.Margin = new Padding(0, 1, 0, 2);
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            row.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
+            row.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             fieldControl.Dock = DockStyle.None;
             fieldControl.Anchor = AnchorStyles.Left | AnchorStyles.Right;
@@ -963,8 +1009,9 @@ namespace CodexCliProfileManager
                 Button btn = actionButtons[i];
                 int colWidth = btn.Width + 6;
                 row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, colWidth));
-                btn.Height = 26;
-                btn.Dock = DockStyle.Fill;
+                btn.Height = 28;
+                btn.Dock = DockStyle.None;
+                btn.Anchor = AnchorStyles.Left | AnchorStyles.Right;
                 btn.Margin = new Padding(6, 2, 0, 2);
                 row.Controls.Add(btn, i + 1, 0);
             }
@@ -1038,7 +1085,7 @@ namespace CodexCliProfileManager
             }, row);
         }
 
-        private static void AddRow(TableLayoutPanel form, string label, Control control,
+        private static Label AddRow(TableLayoutPanel form, string label, Control control,
             string help, int row)
         {
             form.RowCount = Math.Max(form.RowCount, row + 1);
@@ -1048,28 +1095,34 @@ namespace CodexCliProfileManager
             left.AutoSize = true;
             left.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
             left.ForeColor = Ink;
-            left.Padding = new Padding(0, 6, 0, 0);
+            left.Padding = new Padding(0, 7, 0, 0);
             left.Margin = new Padding(2, 2, 8, 4);
 
             var right = new TableLayoutPanel();
             right.Dock = DockStyle.Fill;
             right.AutoSize = true;
+            right.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             right.ColumnCount = 1;
             right.RowCount = String.IsNullOrEmpty(help) ? 1 : 2;
+            right.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            if (right.RowCount == 2) right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             right.Margin = new Padding(0, 0, 0, 6);
             control.Dock = DockStyle.Top;
             right.Controls.Add(control, 0, 0);
+            Label hint = null;
             if (right.RowCount == 2)
             {
-                var hint = new Label
+                hint = new Label
                 {
                     Text = help, AutoSize = true, ForeColor = Muted,
-                    Padding = new Padding(3, 2, 0, 1), Tag = "adaptive-field"
+                    Padding = new Padding(3, 4, 0, 2), Tag = "adaptive-field"
                 };
                 right.Controls.Add(hint, 0, 1);
             }
             form.Controls.Add(left, 0, row);
             form.Controls.Add(right, 1, row);
+            return hint;
         }
 
         private static void AddFullRow(TableLayoutPanel form, Control control, int row)
