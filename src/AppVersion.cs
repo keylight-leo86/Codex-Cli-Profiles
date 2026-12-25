@@ -12,7 +12,7 @@ namespace CodexCliProfileManager
             {
                 Version version = GetVersion();
                 if (version == null) return "";
-                return "v" + version.Major + "." + version.Minor;
+                return "v" + Semantic;
             }
         }
 

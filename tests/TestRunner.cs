@@ -59,6 +59,7 @@ namespace CodexCliProfileManager
                 TestReasoningLogicAndMainModelJson(tempRoot);
                 TestAppUpdater(tempRoot);
                 TestChatCompletionsBridgeAndMode(tempRoot);
+                TestV200Enhancements(tempRoot);
             }
             finally
             {
@@ -969,8 +970,8 @@ namespace CodexCliProfileManager
 
         private static void TestAppVersionAndFileNameSanitization()
         {
-            Check(AppVersion.FourPart == "1.6.0.0" && AppVersion.Semantic == "1.6.0" &&
-                AppVersion.Display == "v1.6",
+            Check(AppVersion.FourPart == "2.0.0.0" && AppVersion.Semantic == "2.0.0" &&
+                AppVersion.Display == "v2.0.0",
                 "AppVersion 与程序集版本一致",
                 AppVersion.FourPart + " / " + AppVersion.Semantic + " / " + AppVersion.Display);
 
@@ -1519,8 +1520,371 @@ namespace CodexCliProfileManager
                 new List<string> { "--profile", "my-chat", "--no-alt-screen" });
             Check(script.Contains("--bridge --parent-pid") &&
                 script.Contains("model_providers.ds_chat.base_url=") &&
+                script.Contains("model_providers.ds_chat.env_key=") &&
                 script.Contains("Stop-Process -Id $bridgeProc.Id"),
-                "Chat 桥接：独立托管启动脚本包含父进程监控与退出自动回收");
+                "Chat 桥接：独立托管启动脚本包含父进程监控、会话令牌覆写与退出自动回收");
+        }
+
+        private static void TestV200Enhancements(string tempRoot)
+        {
+            // 1. 输入清洗：API Key 自动剥离首尾空白、换行、引号与误粘的 Bearer 前缀。
+            Check(AppSettings.CleanApiKey("  Bearer  \"sk-live-12345\" \r\n") == "sk-live-12345" &&
+                AppSettings.CleanApiKey("bearer bearer sk-nested\n") == "sk-nested" &&
+                AppSettings.CleanBaseUrl("  \"https://openrouter.ai/api\"\r\n ") == "https://openrouter.ai/api",
+                "v2.0：API Key 与 Base URL 自动清洗空白、引号与 Bearer 前缀");
+
+            // 2. AtomicFile keepBackup=false 不留 .bak 残留，且清理历史 .bak。
+            string secretStateFile = Path.Combine(tempRoot, "no-bak-state.dat");
+            File.WriteAllText(secretStateFile, "v1", Encoding.UTF8);
+            File.WriteAllText(secretStateFile + ".bak", "stale-secret", Encoding.UTF8);
+            AtomicFile.WriteAllText(secretStateFile, "v2", false);
+            Check(File.ReadAllText(secretStateFile, Encoding.UTF8) == "v2" &&
+                !File.Exists(secretStateFile + ".bak"),
+                "v2.0：内部状态文件 keepBackup=false 原子更新后不留 .bak 密文残留");
+
+            // 3. SettingsStore 完整持久化主题模式、终端宿主、窗口尺寸、折叠状态与跳过版本号。
+            string v2SettingsPath = Path.Combine(tempRoot, "v2-settings.txt");
+            var v2Settings = new AppSettings
+            {
+                ThemeMode = AppThemeMode.Dark,
+                TerminalHost = AppSettings.TerminalWindowsTerminal,
+                WindowWidth = 1180,
+                WindowHeight = 820,
+                DevPanelExpanded = true,
+                SkippedUpdateVersion = "v2.0.1",
+                MainApiKey = "Bearer sk-clean-me\r\n"
+            };
+            SettingsStore.Save(v2SettingsPath, v2Settings);
+            AppSettings v2Loaded = SettingsStore.Load(v2SettingsPath);
+            Check(v2Loaded.ThemeMode == AppThemeMode.Dark &&
+                v2Loaded.TerminalHost == AppSettings.TerminalWindowsTerminal &&
+                v2Loaded.WindowWidth == 1180 &&
+                v2Loaded.WindowHeight == 820 &&
+                v2Loaded.DevPanelExpanded &&
+                v2Loaded.SkippedUpdateVersion == "v2.0.1" &&
+                v2Loaded.MainApiKey == "sk-clean-me" &&
+                !File.Exists(v2SettingsPath + ".bak"),
+                "v2.0：SettingsStore 往返主题、终端宿主、窗口尺寸、面板状态与跳过版本");
+
+            // 4. 进程内极速 PATH 查找与 codex.cmd 兼容。
+            string fakeBinDir = Path.Combine(tempRoot, "fake-npm-bin");
+            Directory.CreateDirectory(fakeBinDir);
+            string fakeCodexCmd = Path.Combine(fakeBinDir, "codex.cmd");
+            File.WriteAllText(fakeCodexCmd, "@echo off\r\necho CODEX_CMD_OK\r\n", Encoding.ASCII);
+            string foundCmd = ShellEnvironment.SearchPathExecutable(
+                new[] { "codex.exe", "codex.cmd" }, null, fakeBinDir);
+            Check(String.Equals(foundCmd, Path.GetFullPath(fakeCodexCmd), StringComparison.OrdinalIgnoreCase),
+                "v2.0：进程内 PATH 搜索支持 npm 全局安装的 codex.cmd");
+
+            string hostExe, hostArgs;
+            CodexLauncher.ResolveTerminalHostCommand(AppSettings.TerminalWindowsPowerShell, tempRoot, "AAAA",
+                out hostExe, out hostArgs);
+            Check(hostExe == "powershell.exe" && hostArgs.Contains("-EncodedCommand AAAA"),
+                "v2.0：终端宿主支持显式选择 Windows PowerShell");
+
+            // 5. 注册表代理字符串解析（支持多协议映射与裸 host:port，过滤 socks）。
+            Uri p1 = WinTheme.ParseRegistryProxyServer("127.0.0.1:12000");
+            Uri p2 = WinTheme.ParseRegistryProxyServer("http=127.0.0.1:7890;https=127.0.0.1:7891");
+            Uri p3 = WinTheme.ParseRegistryProxyServer("socks=127.0.0.1:1080");
+            Check(p1 != null && p1.Host == "127.0.0.1" && p1.Port == 12000 &&
+                p2 != null && p2.Port == 7891 &&
+                p3 == null,
+                "v2.0：WinTheme 准确解析注册表 ProxyServer 配置");
+
+            // 6. AppUpdater：302 Location 提取、SHA256SUMS.txt 多文件匹配、403 直连兜底、Markdown 排版与强制 SHA-256 拦截。
+            Check(AppUpdater.ExtractTagFromRedirectLocation(
+                    "https://github.com/keylight-leo86/Codex-Cli-Profiles/releases/tag/v2.1.0?foo=1") == "v2.1.0" &&
+                AppUpdater.ExtractTagFromRedirectLocation(
+                    "https://github.com/keylight-leo86/Codex-Cli-Profiles/releases") == null,
+                "v2.0：AppUpdater 从 302 Location 准确提取版本标签");
+
+            string shaSumsSample = "\uFEFF" +
+                "1111111111111111111111111111111111111111111111111111111111111111  CodexCliProfileManager.exe\r\n" +
+                "2222222222222222222222222222222222222222222222222222222222222222 *Codex-Cli-Profiles-v2.0.0-windows.zip\r\n";
+            Check(AppUpdater.ParseSha256ForAsset(shaSumsSample, "CodexCliProfileManager.exe") ==
+                    "1111111111111111111111111111111111111111111111111111111111111111" &&
+                AppUpdater.ParseSha256ForAsset(shaSumsSample, "Codex-Cli-Profiles-v2.0.0-windows.zip") ==
+                    "2222222222222222222222222222222222222222222222222222222222222222" &&
+                AppUpdater.ParseSha256ForAsset(shaSumsSample, "other.zip") == null,
+                "v2.0：AppUpdater 精准按文件名匹配多行 SHA256SUMS.txt（兼容 BOM 与 * 标记）");
+
+            string richReleaseJson = "{" +
+                "\"tag_name\":\"v2.0.0\"," +
+                "\"published_at\":\"2026-12-25T04:00:00Z\"," +
+                "\"draft\":false,\"prerelease\":false," +
+                "\"html_url\":\"https://github.com/keylight-leo86/Codex-Cli-Profiles/releases/tag/v2.0.0\"," +
+                "\"body\":\"## 标题\\n- **亮点**：支持 `SHA-256`\"," +
+                "\"assets\":[" +
+                "  {\"name\":\"Codex-Cli-Profiles-v2.0.0-windows.zip\",\"browser_download_url\":\"https://example.com/v2.zip\",\"size\":123456,\"digest\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}," +
+                "  {\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://example.com/SHA256SUMS.txt\",\"size\":200}" +
+                "]}";
+            ReleaseInfo richParsed = AppUpdater.ParseLatestReleaseJson(richReleaseJson);
+            Check(richParsed != null &&
+                richParsed.PublishedDate == "2026-12-25" &&
+                richParsed.AssetSize == 123456 &&
+                richParsed.AssetDigestSha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" &&
+                richParsed.ChecksumDownloadUrl == "https://example.com/SHA256SUMS.txt",
+                "v2.0：AppUpdater 解析发布日期、文件大小、SHA256SUMS.txt 与原生 digest");
+
+            Check(AppUpdater.ParseLatestReleaseJson("{\"tag_name\":\"v2.1.0\",\"draft\":true}") == null,
+                "v2.0：AppUpdater 自动忽略草稿或预发布版本");
+
+            string formattedNotes = UpdateConfirmDialog.FormatReleaseNotesMarkdown("## 新版标题\r\n- **功能 A**：支持 `Cascadia Mono`\r\n> 升级提示");
+            Check(formattedNotes.Contains("【新版标题】") &&
+                formattedNotes.Contains("• 功能 A：支持 Cascadia Mono") &&
+                !formattedNotes.Contains("**") && !formattedNotes.Contains("`"),
+                "v2.0：更新弹窗轻量 Markdown 渲染去除裸符号");
+
+            // 模拟无任何 SHA-256 来源的更新包：必须被强制拦截，绝不静默放行！
+            var unverifiedServer = new TcpListener(IPAddress.Loopback, 0);
+            unverifiedServer.Start();
+            int unverifiedPort = ((IPEndPoint)unverifiedServer.LocalEndpoint).Port;
+            var unverifiedThread = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    using (TcpClient c = unverifiedServer.AcceptTcpClient())
+                    using (NetworkStream s = c.GetStream())
+                    {
+                        byte[] buf = new byte[1024];
+                        s.Read(buf, 0, buf.Length);
+                        byte[] body = new byte[2048];
+                        body[0] = 0x4D; body[1] = 0x5A;
+                        byte[] hdr = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+                            body.Length + "\r\nConnection: close\r\n\r\n");
+                        s.Write(hdr, 0, hdr.Length);
+                        s.Write(body, 0, body.Length);
+                    }
+                }
+                catch { }
+            });
+            unverifiedThread.IsBackground = true;
+            unverifiedThread.Start();
+            try
+            {
+                var unverifiedRelease = new ReleaseInfo
+                {
+                    TagName = "v9.9.9",
+                    Version = new Version(9, 9, 9, 0),
+                    AssetName = "CodexCliProfileManager.exe",
+                    AssetDownloadUrl = "http://127.0.0.1:" + unverifiedPort + "/CodexCliProfileManager.exe",
+                    AssetKind = UpdateAssetKind.Executable,
+                    ChecksumDownloadUrl = "",
+                    AssetDigestSha256 = ""
+                };
+                bool blockedUnverified = false;
+                try
+                {
+                    AppUpdater.DownloadAndPrepareExecutable(unverifiedRelease, 5000, CancellationToken.None, (Action<string>)null);
+                }
+                catch (UpdateNetworkException ex)
+                {
+                    blockedUnverified = (ex.Kind == UpdateErrorKind.VerificationFailed);
+                }
+                Check(blockedUnverified, "v2.0：缺失 SHA-256 校验信息时强制拦截更新，绝不运行未校验二进制");
+            }
+            finally
+            {
+                try { unverifiedServer.Stop(); }
+                catch { }
+            }
+
+            // 7. ChatCompletionsBridge v2.0 安全与协议边界测试：
+            // 7a) 子路径网关（如 https://openrouter.ai/api）自动包含 /v1/chat/completions 回退
+            string[] subpathCandidates = ChatCompletionsBridge.BuildChatEndpointCandidates("https://openrouter.ai/api");
+            Check(subpathCandidates.Length == 2 &&
+                subpathCandidates[0] == "https://openrouter.ai/api/chat/completions" &&
+                subpathCandidates[1] == "https://openrouter.ai/api/v1/chat/completions",
+                "v2.0：Chat 桥接对无版本号的子路径网关（如 /api）补齐 /v1/chat/completions 候选");
+
+            // 7b) 工具函数名被拆成多个 SSE chunk 到达时完整拼接不截断
+            string splitToolNameSse =
+                "data: {\"id\":\"c2\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_split\",\"type\":\"function\",\"function\":{\"name\":\"exec_\"}}]}}]}\n\n" +
+                "data: {\"id\":\"c2\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"command\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n" +
+                "data: [DONE]\n\n";
+            using (var inS = new MemoryStream(Encoding.UTF8.GetBytes(splitToolNameSse)))
+            using (var outS = new MemoryStream())
+            {
+                ChatCompletionsBridge.TranslateChatSseStreamToResponses(inS, outS, "m");
+                string sseText = Encoding.UTF8.GetString(outS.ToArray());
+                Check(sseText.Contains("\"name\":\"exec_command\"") &&
+                    !sseText.Contains("\"name\":\"exec_\""),
+                    "v2.0：Chat 桥接正确拼接跨多个 SSE 分片到达的工具函数名");
+            }
+
+            // 7c) 流内上游报错 -> response.failed；finish_reason=length -> response.incomplete
+            string midStreamErrSse =
+                "data: {\"error\":{\"message\":\"Upstream rate limit hit\",\"type\":\"rate_limit_error\"}}\n\n" +
+                "data: [DONE]\n\n";
+            using (var inErr = new MemoryStream(Encoding.UTF8.GetBytes(midStreamErrSse)))
+            using (var outErr = new MemoryStream())
+            {
+                ChatCompletionsBridge.TranslateChatSseStreamToResponses(inErr, outErr, "m");
+                string errOut = Encoding.UTF8.GetString(outErr.ToArray());
+                Check(errOut.Contains("event: response.failed") &&
+                    errOut.Contains("\"status\":\"failed\"") &&
+                    errOut.Contains("Upstream rate limit hit"),
+                    "v2.0：Chat 桥接将流内 error 准确映射为 response.failed 而非空成功");
+            }
+
+            string lengthTruncatedSse =
+                "data: {\"id\":\"c3\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n" +
+                "data: [DONE]\n\n";
+            using (var inLen = new MemoryStream(Encoding.UTF8.GetBytes(lengthTruncatedSse)))
+            using (var outLen = new MemoryStream())
+            {
+                ChatCompletionsBridge.TranslateChatSseStreamToResponses(inLen, outLen, "m");
+                string lenOut = Encoding.UTF8.GetString(outLen.ToArray());
+                Check(lenOut.Contains("event: response.incomplete") &&
+                    lenOut.Contains("\"status\":\"incomplete\"") &&
+                    lenOut.Contains("max_output_tokens"),
+                    "v2.0：Chat 桥接将 finish_reason=length 映射为 response.incomplete");
+            }
+
+            // 7d) 本地会话令牌鉴权（401）、浏览器跨域拦截（403）、64MB 超限保护（413）与真实上游 Key 隔离
+            var secUpstream = new TcpListener(IPAddress.Loopback, 0);
+            secUpstream.Start();
+            int secUpPort = ((IPEndPoint)secUpstream.LocalEndpoint).Port;
+            string observedUpstreamAuth = "";
+            var secUpThread = new Thread((ThreadStart)delegate
+            {
+                try
+                {
+                    using (TcpClient c = secUpstream.AcceptTcpClient())
+                    using (NetworkStream s = c.GetStream())
+                    {
+                        byte[] buf = new byte[4096];
+                        int n = s.Read(buf, 0, buf.Length);
+                        string reqText = Encoding.ASCII.GetString(buf, 0, Math.Max(0, n));
+                        foreach (string line in reqText.Split(new[] { "\r\n" }, StringSplitOptions.None))
+                        {
+                            if (line.StartsWith("Authorization:", StringComparison.OrdinalIgnoreCase))
+                                observedUpstreamAuth = line.Substring("Authorization:".Length).Trim();
+                        }
+                        string respBody = "{\"data\":[{\"id\":\"sec-model-1\"}]}";
+                        byte[] bodyBytes = Encoding.UTF8.GetBytes(respBody);
+                        byte[] hdr = Encoding.ASCII.GetBytes(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            bodyBytes.Length + "\r\nConnection: close\r\n\r\n");
+                        s.Write(hdr, 0, hdr.Length);
+                        s.Write(bodyBytes, 0, bodyBytes.Length);
+                    }
+                }
+                catch { }
+            });
+            secUpThread.IsBackground = true;
+            secUpThread.Start();
+
+            try
+            {
+                string sessionToken = ChatCompletionsBridge.GenerateSessionToken();
+                using (var secBridge = new ChatCompletionsBridge(
+                    "http://127.0.0.1:" + secUpPort + "/v1", "sk-real-paid-key", sessionToken))
+                {
+                    // 无令牌 -> 401
+                    int noTokenStatus = ProbeBridgeHttpStatus(secBridge.LocalBaseUrl + "/models", null, null);
+                    // 错误令牌 -> 401
+                    int wrongTokenStatus = ProbeBridgeHttpStatus(secBridge.LocalBaseUrl + "/models", "Bearer wrong", null);
+                    // 带浏览器 Origin -> 403（即使携带正确令牌也拒绝）
+                    int browserOriginStatus = ProbeBridgeHttpStatus(secBridge.LocalBaseUrl + "/models",
+                        "Bearer " + sessionToken, "https://evil.example");
+                    // 超大 Content-Length -> 413（原始 TCP 发送声明 100 MB 的请求头，不实际发 100 MB 数据）
+                    int oversizeStatus = ProbeRawOversizeStatus(secBridge.Port, sessionToken);
+                    // 正确一次性会话令牌 -> 200，且上游收到的是真实 sk-real-paid-key 而非本地会话令牌
+                    int validStatus = ProbeBridgeHttpStatus(secBridge.LocalBaseUrl + "/models",
+                        "Bearer " + sessionToken, null);
+                    secUpThread.Join(2000);
+
+                    Check(noTokenStatus == 401 && wrongTokenStatus == 401,
+                        "v2.0：Chat 桥接拦截无令牌或错误令牌的本机请求（HTTP 401）",
+                        noTokenStatus + "/" + wrongTokenStatus);
+                    Check(browserOriginStatus == 403,
+                        "v2.0：Chat 桥接拦截浏览器跨站探测请求（HTTP 403）",
+                        browserOriginStatus.ToString());
+                    Check(oversizeStatus == 413,
+                        "v2.0：Chat 桥接拦截超过 64 MB 的超大请求体（HTTP 413）",
+                        oversizeStatus.ToString());
+                    Check(validStatus == 200 && observedUpstreamAuth == "Bearer sk-real-paid-key",
+                        "v2.0：Chat 桥接校验本地令牌通过后自动换用真实上游 API Key",
+                        validStatus + " / " + observedUpstreamAuth);
+                }
+            }
+            finally
+            {
+                try { secUpstream.Stop(); }
+                catch { }
+            }
+
+            // 8. ProfileSummary 扩展元数据（模式/提供商/地址）与主窗口无异常深浅色实例化测试。
+            string profDir = Path.Combine(tempRoot, "v2-profiles");
+            Directory.CreateDirectory(profDir);
+            var pChat = new AppSettings
+            {
+                Profile = "p-chat",
+                ProviderModeIndex = AppSettings.ModeCustomChatCompletions,
+                ProviderId = "openrouter",
+                ProviderName = "OpenRouter",
+                Model = "deepseek/deepseek-r1",
+                BaseUrl = "https://openrouter.ai/api/v1"
+            };
+            File.WriteAllText(Path.Combine(profDir, "p-chat.config.toml"), TomlGenerator.Build(pChat), Encoding.UTF8);
+            var pStore = new ProfileStore(profDir);
+            List<ProfileSummary> summaries = pStore.ListManaged();
+            Check(summaries.Count == 1 &&
+                summaries[0].ProviderModeLabel == "Chat 桥接" &&
+                summaries[0].ProviderDisplay == "OpenRouter" &&
+                summaries[0].BaseUrl == "https://openrouter.ai/api/v1",
+                "v2.0：ProfileStore 提取模式标签、服务商名称与 Base URL 供六列表格展示");
+
+            using (var form = new MainForm())
+            {
+                Check(form.Text.Contains("v2.0.0") && form.AllowDrop && form.KeyPreview,
+                    "v2.0：MainForm 实例化、v2.0.0 标题、拖拽与全局快捷键初始化正常");
+            }
+        }
+
+        private static int ProbeBridgeHttpStatus(string url, string authHeader, string originHeader)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = 5000;
+            if (!String.IsNullOrEmpty(authHeader)) req.Headers["Authorization"] = authHeader;
+            if (!String.IsNullOrEmpty(originHeader)) req.Headers["Origin"] = originHeader;
+            try
+            {
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                    return (int)resp.StatusCode;
+            }
+            catch (WebException ex)
+            {
+                var httpResp = ex.Response as HttpWebResponse;
+                return httpResp == null ? -1 : (int)httpResp.StatusCode;
+            }
+        }
+
+        private static int ProbeRawOversizeStatus(int port, string token)
+        {
+            using (var client = new TcpClient("127.0.0.1", port))
+            using (NetworkStream s = client.GetStream())
+            {
+                string rawReq =
+                    "POST /v1/responses HTTP/1.1\r\n" +
+                    "Host: 127.0.0.1:" + port + "\r\n" +
+                    "Authorization: Bearer " + token + "\r\n" +
+                    "Content-Length: 100000000\r\n" +
+                    "Connection: close\r\n\r\n";
+                byte[] reqBytes = Encoding.ASCII.GetBytes(rawReq);
+                s.Write(reqBytes, 0, reqBytes.Length);
+                s.Flush();
+                using (var reader = new StreamReader(s, Encoding.ASCII))
+                {
+                    string statusLine = reader.ReadLine() ?? "";
+                    string[] parts = statusLine.Split(' ');
+                    int code;
+                    return parts.Length >= 2 && Int32.TryParse(parts[1], out code) ? code : -1;
+                }
+            }
         }
 
         private static void TryExpectFailure(Action action, string name)

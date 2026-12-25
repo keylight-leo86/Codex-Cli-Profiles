@@ -6,7 +6,9 @@ using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml;
 
@@ -15,16 +17,23 @@ namespace CodexCliProfileManager
     /// <summary>
     /// 零外部依赖的本地协议桥接器：在 127.0.0.1 临时端口监听 OpenAI Responses API (/v1/responses)，
     /// 实时转换为上游 OpenAI Chat Completions API (/chat/completions)，并将流式 SSE 翻译回 Responses 事件流。
-    /// 支持作为进程内实例（测试主模型）或隐藏子进程（--bridge，随 CLI 窗口生命周期自动退场）运行。
+    /// 内置本地一次性 Bearer 会话令牌鉴权、浏览器跨域请求拦截、64 MB 请求体保护与父进程内核句柄生命周期绑定。
     /// </summary>
     internal sealed class ChatCompletionsBridge : IDisposable
     {
         public const string UpstreamEnvName = "CODEX_CLI_PM_BRIDGE_UPSTREAM";
         public const string KeyEnvPointerName = "CODEX_CLI_PM_BRIDGE_KEY_ENV";
+        public const string UpstreamKeyEnvName = "CODEX_CLI_PM_BRIDGE_UPSTREAM_KEY";
+        public const string LocalTokenEnvName = "CODEX_CLI_PM_BRIDGE_LOCAL_TOKEN";
+        public const int MaxRequestBodyBytes = 64 * 1024 * 1024;
+
+        private static readonly Regex VersionedPathSuffixRegex =
+            new Regex(@"/v\d+$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static bool tlsConfigured;
 
         private readonly string upstreamBaseUrl;
         private readonly string apiKey;
+        private readonly string requiredLocalToken;
         private readonly TcpListener listener;
         private readonly Thread acceptThread;
         private readonly object endpointLock = new object();
@@ -39,11 +48,18 @@ namespace CodexCliProfileManager
         }
 
         public ChatCompletionsBridge(string upstreamBaseUrl, string apiKey)
+            : this(upstreamBaseUrl, apiKey, null)
+        {
+        }
+
+        public ChatCompletionsBridge(string upstreamBaseUrl, string apiKey, string requiredLocalToken)
         {
             if (String.IsNullOrWhiteSpace(upstreamBaseUrl))
                 throw new InvalidOperationException("Chat 桥接上游 API Base URL 不能为空。");
             this.upstreamBaseUrl = upstreamBaseUrl.Trim().TrimEnd('/');
-            this.apiKey = apiKey ?? "";
+            this.apiKey = AppSettings.CleanApiKey(apiKey);
+            this.requiredLocalToken = String.IsNullOrWhiteSpace(requiredLocalToken)
+                ? null : requiredLocalToken.Trim();
             EnsureTls();
 
             listener = new TcpListener(IPAddress.Loopback, 0);
@@ -56,9 +72,22 @@ namespace CodexCliProfileManager
             acceptThread.Start();
         }
 
+        public static string GenerateSessionToken()
+        {
+            byte[] bytes = new byte[24];
+            using (var rng = new RNGCryptoServiceProvider())
+            {
+                rng.GetBytes(bytes);
+            }
+            var sb = new StringBuilder("ccpm_bt_", 8 + bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+                sb.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+
         /// <summary>
         /// 独立伴随子进程入口：CodexCliProfileManager.exe --bridge --parent-pid &lt;pid&gt; --port-file &lt;path&gt;
-        /// 从子进程环境变量读取上游地址与密钥（密钥绝不出现在命令行），父进程退出后自动结束。
+        /// 启动时立即绑定父进程内核句柄并阻塞等待退出（零轮询开销，免疫系统 PID 复用）。
         /// </summary>
         public static int RunCompanionProcess(string[] args)
         {
@@ -73,24 +102,62 @@ namespace CodexCliProfileManager
             }
 
             string upstream = Environment.GetEnvironmentVariable(UpstreamEnvName);
+            string directKey = Environment.GetEnvironmentVariable(UpstreamKeyEnvName);
             string keyEnvName = Environment.GetEnvironmentVariable(KeyEnvPointerName);
-            string key = String.IsNullOrWhiteSpace(keyEnvName)
-                ? "" : (Environment.GetEnvironmentVariable(keyEnvName) ?? "");
+            string key = !String.IsNullOrWhiteSpace(directKey)
+                ? directKey
+                : (String.IsNullOrWhiteSpace(keyEnvName) ? "" : (Environment.GetEnvironmentVariable(keyEnvName) ?? ""));
+            string localToken = Environment.GetEnvironmentVariable(LocalTokenEnvName);
+
             if (String.IsNullOrWhiteSpace(upstream))
                 return 2;
 
+            Process parentProcess = null;
+            if (parentPid > 0)
+            {
+                try
+                {
+                    parentProcess = Process.GetProcessById(parentPid);
+                    if (parentProcess.HasExited)
+                    {
+                        parentProcess.Dispose();
+                        return 0;
+                    }
+                }
+                catch
+                {
+                    return 0;
+                }
+            }
+
             try
             {
-                using (var bridge = new ChatCompletionsBridge(upstream, key))
+                using (parentProcess)
+                using (var bridge = new ChatCompletionsBridge(upstream, key, localToken))
                 {
                     if (!String.IsNullOrWhiteSpace(portFile))
-                        File.WriteAllText(portFile, bridge.Port.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);
-
-                    while (true)
                     {
-                        if (parentPid > 0 && !IsProcessAlive(parentPid))
-                            break;
-                        Thread.Sleep(400);
+                        string tmpPortFile = portFile + ".tmp";
+                        File.WriteAllText(tmpPortFile, bridge.Port.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);
+                        try
+                        {
+                            if (File.Exists(portFile)) File.Delete(portFile);
+                            File.Move(tmpPortFile, portFile);
+                        }
+                        catch
+                        {
+                            File.WriteAllText(portFile, bridge.Port.ToString(CultureInfo.InvariantCulture), Encoding.ASCII);
+                            AtomicFile.TryDeleteSilently(tmpPortFile);
+                        }
+                    }
+
+                    if (parentProcess != null)
+                    {
+                        parentProcess.WaitForExit();
+                    }
+                    else
+                    {
+                        Thread.Sleep(Timeout.Infinite);
                     }
                 }
                 return 0;
@@ -98,19 +165,6 @@ namespace CodexCliProfileManager
             catch
             {
                 return 1;
-            }
-        }
-
-        private static bool IsProcessAlive(int pid)
-        {
-            try
-            {
-                using (Process process = Process.GetProcessById(pid))
-                    return !process.HasExited;
-            }
-            catch
-            {
-                return false;
             }
         }
 
@@ -141,6 +195,11 @@ namespace CodexCliProfileManager
             }
         }
 
+        private sealed class PayloadTooLargeException : Exception
+        {
+            public PayloadTooLargeException(string message) : base(message) { }
+        }
+
         private void HandleClient(TcpClient client)
         {
             using (client)
@@ -151,19 +210,33 @@ namespace CodexCliProfileManager
                     client.SendTimeout = 300000;
                     using (NetworkStream stream = client.GetStream())
                     {
-                        HttpRequestData request = ReadHttpRequest(stream);
+                        HttpRequestData request;
+                        try
+                        {
+                            request = ReadHttpRequest(stream);
+                        }
+                        catch (PayloadTooLargeException ex)
+                        {
+                            WriteJsonResponse(stream, 413, "Payload Too Large",
+                                "{\"error\":{\"message\":\"" + EscapeJsonContent(ex.Message) +
+                                "\",\"type\":\"invalid_request_error\"}}");
+                            return;
+                        }
                         if (request == null) return;
+
+                        if (!ValidateLocalRequestSecurity(request, stream))
+                            return;
 
                         string pathOnly = StripQuery(request.Path);
                         if (String.Equals(request.Method, "GET", StringComparison.OrdinalIgnoreCase) &&
-                            (pathOnly.EndsWith("/models", StringComparison.OrdinalIgnoreCase)))
+                            pathOnly.EndsWith("/models", StringComparison.OrdinalIgnoreCase))
                         {
                             HandleModelsPassThrough(stream, request);
                             return;
                         }
 
                         if (String.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase) &&
-                            (pathOnly.EndsWith("/responses", StringComparison.OrdinalIgnoreCase)))
+                            pathOnly.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
                         {
                             HandleResponsesRequest(stream, request);
                             return;
@@ -180,9 +253,62 @@ namespace CodexCliProfileManager
             }
         }
 
+        private bool ValidateLocalRequestSecurity(HttpRequestData request, NetworkStream downstream)
+        {
+            // 1. 始终拦截来自浏览器网页的跨站探测请求（防本地端口扫描 / DNS Rebinding / CSRF）
+            if (request.Headers.ContainsKey("origin") ||
+                request.Headers.ContainsKey("sec-fetch-site") ||
+                request.Headers.ContainsKey("sec-fetch-mode"))
+            {
+                WriteJsonResponse(downstream, 403, "Forbidden",
+                    "{\"error\":{\"message\":\"Browser cross-origin requests to local bridge are forbidden.\",\"type\":\"permission_error\"}}");
+                return false;
+            }
+
+            // 2. 若启用了会话专属本地令牌，则强制常量时间校验 Authorization: Bearer <token>
+            if (!String.IsNullOrEmpty(requiredLocalToken))
+            {
+                string authHeader;
+                if (!request.Headers.TryGetValue("authorization", out authHeader) ||
+                    String.IsNullOrWhiteSpace(authHeader))
+                {
+                    WriteJsonResponse(downstream, 401, "Unauthorized",
+                        "{\"error\":{\"message\":\"Missing local bridge session token.\",\"type\":\"authentication_error\"}}");
+                    return false;
+                }
+
+                string trimmed = authHeader.Trim();
+                string tokenPart = trimmed.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                    ? trimmed.Substring("Bearer ".Length).Trim()
+                    : trimmed;
+                if (!FixedTimeEquals(tokenPart, requiredLocalToken))
+                {
+                    WriteJsonResponse(downstream, 401, "Unauthorized",
+                        "{\"error\":{\"message\":\"Invalid local bridge session token.\",\"type\":\"authentication_error\"}}");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool FixedTimeEquals(string left, string right)
+        {
+            byte[] a = Encoding.UTF8.GetBytes(left ?? "");
+            byte[] b = Encoding.UTF8.GetBytes(right ?? "");
+            int diff = a.Length ^ b.Length;
+            int max = Math.Max(a.Length, b.Length);
+            for (int i = 0; i < max; i++)
+            {
+                byte ba = i < a.Length ? a[i] : (byte)0;
+                byte bb = i < b.Length ? b[i] : (byte)0;
+                diff |= (ba ^ bb);
+            }
+            return diff == 0;
+        }
+
         private void HandleModelsPassThrough(NetworkStream downstream, HttpRequestData request)
         {
-            string authHeader = ResolveAuthorizationHeader(request);
+            string authHeader = ResolveUpstreamAuthorizationHeader(request);
             string[] candidates = BuildModelsCandidates(upstreamBaseUrl);
             for (int i = 0; i < candidates.Length; i++)
             {
@@ -192,6 +318,7 @@ namespace CodexCliProfileManager
                     req.Method = "GET";
                     req.Timeout = 15000;
                     req.ReadWriteTimeout = 15000;
+                    req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
                     if (!String.IsNullOrEmpty(authHeader))
                         req.Headers["Authorization"] = authHeader;
                     using (var resp = (HttpWebResponse)req.GetResponse())
@@ -230,16 +357,17 @@ namespace CodexCliProfileManager
                 return;
             }
 
-            string authHeader = ResolveAuthorizationHeader(request);
+            string authHeader = ResolveUpstreamAuthorizationHeader(request);
             string[] candidates = GetChatEndpointCandidates();
             byte[] chatBodyBytes = Encoding.UTF8.GetBytes(translated.ChatRequestJson);
 
             for (int i = 0; i < candidates.Length; i++)
             {
                 string endpoint = candidates[i];
+                HttpWebRequest upstreamReq = null;
                 try
                 {
-                    var upstreamReq = (HttpWebRequest)WebRequest.Create(endpoint);
+                    upstreamReq = (HttpWebRequest)WebRequest.Create(endpoint);
                     upstreamReq.Method = "POST";
                     upstreamReq.ContentType = "application/json; charset=utf-8";
                     upstreamReq.Accept = translated.Stream ? "text/event-stream, application/json" : "application/json";
@@ -265,17 +393,33 @@ namespace CodexCliProfileManager
 
                         if (translated.Stream)
                         {
-                            WriteSseHeaders(downstream);
-                            if (isSse)
+                            try
                             {
-                                TranslateChatSseStreamToResponses(respStream, downstream, translated.Model);
+                                WriteSseHeaders(downstream);
+                                if (isSse)
+                                {
+                                    TranslateChatSseStreamToResponses(respStream, downstream, translated.Model);
+                                }
+                                else
+                                {
+                                    string jsonBody = ReadAllUtf8(respStream);
+                                    EmitNonStreamingChatJsonAsResponsesSse(jsonBody, downstream, translated.Model);
+                                }
+                                WriteChunkEnd(downstream);
                             }
-                            else
+                            catch (IOException)
                             {
-                                string jsonBody = ReadAllUtf8(respStream);
-                                EmitNonStreamingChatJsonAsResponsesSse(jsonBody, downstream, translated.Model);
+                                // 下游 CLI 主动断开（如 Ctrl+C / Esc）：立即中止上游请求，停止后台继续吐 token 计费！
+                                try { upstreamReq.Abort(); }
+                                catch { }
+                                return;
                             }
-                            WriteChunkEnd(downstream);
+                            catch (SocketException)
+                            {
+                                try { upstreamReq.Abort(); }
+                                catch { }
+                                return;
+                            }
                         }
                         else
                         {
@@ -305,8 +449,14 @@ namespace CodexCliProfileManager
             }
         }
 
-        private string ResolveAuthorizationHeader(HttpRequestData request)
+        private string ResolveUpstreamAuthorizationHeader(HttpRequestData request)
         {
+            // 若已开启本地一次性令牌鉴权，绝不将本地桥接令牌透传给上游，始终使用真实上游 API Key。
+            if (!String.IsNullOrEmpty(requiredLocalToken))
+            {
+                return String.IsNullOrWhiteSpace(apiKey) ? "" : ("Bearer " + apiKey);
+            }
+
             string incoming;
             if (request.Headers.TryGetValue("authorization", out incoming) && !String.IsNullOrWhiteSpace(incoming))
                 return incoming.Trim();
@@ -325,6 +475,17 @@ namespace CodexCliProfileManager
             return BuildChatEndpointCandidates(upstreamBaseUrl);
         }
 
+        internal static bool HasExplicitApiVersionSegment(string urlOrPath)
+        {
+            if (String.IsNullOrWhiteSpace(urlOrPath)) return false;
+            string trimmed = urlOrPath.Trim().TrimEnd('/');
+            Uri parsed;
+            string path = Uri.TryCreate(trimmed, UriKind.Absolute, out parsed)
+                ? (parsed.AbsolutePath ?? "").TrimEnd('/')
+                : trimmed;
+            return path.Length > 0 && VersionedPathSuffixRegex.IsMatch(path);
+        }
+
         internal static string[] BuildChatEndpointCandidates(string baseUrl)
         {
             string trimmed = (baseUrl ?? "").Trim().TrimEnd('/');
@@ -332,23 +493,19 @@ namespace CodexCliProfileManager
                 return new[] { trimmed };
 
             var candidates = new List<string> { trimmed + "/chat/completions" };
-            Uri parsed;
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out parsed))
-            {
-                string path = (parsed.AbsolutePath ?? "").TrimEnd('/');
-                if (path.Length == 0)
-                    candidates.Add(trimmed + "/v1/chat/completions");
-            }
+            // 仅当末尾不含 /v1、/v2、/v3、/v4 等显式版本段时，追加 /v1/chat/completions 回退（覆盖根域名与 /api、/openai 等子路径网关）
+            if (!HasExplicitApiVersionSegment(trimmed))
+                candidates.Add(trimmed + "/v1/chat/completions");
             return candidates.ToArray();
         }
 
-        private static string[] BuildModelsCandidates(string baseUrl)
+        internal static string[] BuildModelsCandidates(string baseUrl)
         {
             string trimmed = (baseUrl ?? "").Trim().TrimEnd('/');
             if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
                 trimmed = trimmed.Substring(0, trimmed.Length - "/chat/completions".Length).TrimEnd('/');
             var list = new List<string> { trimmed + "/models" };
-            if (!trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+            if (!HasExplicitApiVersionSegment(trimmed))
                 list.Add(trimmed + "/v1/models");
             return list.ToArray();
         }
@@ -549,7 +706,6 @@ namespace CodexCliProfileManager
                 return;
             }
 
-            // Standard message item (or role-bearing object)
             string role = ReadString(item, "role");
             if (String.IsNullOrWhiteSpace(role)) return;
             role = role.Trim().ToLowerInvariant();
@@ -738,6 +894,7 @@ namespace CodexCliProfileManager
                     if (payload.Length == 0) continue;
                     if (payload == "[DONE]") break;
                     state.ProcessChatChunkJson(payload);
+                    if (state.HasStreamError) break;
                 }
             }
             state.EmitCompleted();
@@ -758,7 +915,7 @@ namespace CodexCliProfileManager
             {
                 var state = new SseTranslatorState(ms, fallbackModel);
                 state.ProcessNonStreamingChatJson(chatJson);
-                return state.BuildCompletedResponseObjectJson();
+                return state.BuildTerminalResponseObjectJson();
             }
         }
 
@@ -771,6 +928,9 @@ namespace CodexCliProfileManager
             private long inputTokens;
             private long outputTokens;
             private long totalTokens;
+
+            private string streamErrorMessage;
+            private bool truncatedByLength;
 
             private bool reasoningOpened;
             private bool reasoningClosed;
@@ -787,6 +947,11 @@ namespace CodexCliProfileManager
             private readonly Dictionary<int, ActiveToolCall> toolCalls = new Dictionary<int, ActiveToolCall>();
             private readonly List<ActiveToolCall> orderedToolCalls = new List<ActiveToolCall>();
             private readonly List<string> completedOutputItems = new List<string>();
+
+            public bool HasStreamError
+            {
+                get { return !String.IsNullOrEmpty(streamErrorMessage); }
+            }
 
             public SseTranslatorState(Stream downstream, string fallbackModel)
             {
@@ -809,6 +974,9 @@ namespace CodexCliProfileManager
                 try { root = LoadJson(chunkJson); }
                 catch { return; }
 
+                if (TryCaptureUpstreamError(root))
+                    return;
+
                 string chunkModel = ReadString(root, "model");
                 if (!String.IsNullOrWhiteSpace(chunkModel)) model = chunkModel;
                 CaptureUsage(root["usage"]);
@@ -821,6 +989,10 @@ namespace CodexCliProfileManager
                     if (n is XmlElement) { firstChoice = (XmlElement)n; break; }
                 }
                 if (firstChoice == null) return;
+
+                string finishReason = ReadString(firstChoice, "finish_reason");
+                if (String.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+                    truncatedByLength = true;
 
                 XmlElement delta = firstChoice["delta"];
                 if (delta == null || delta.GetAttribute("type") != "object") return;
@@ -849,6 +1021,9 @@ namespace CodexCliProfileManager
             public void ProcessNonStreamingChatJson(string chatJson)
             {
                 XmlElement root = LoadJson(chatJson);
+                if (TryCaptureUpstreamError(root))
+                    return;
+
                 string respModel = ReadString(root, "model");
                 if (!String.IsNullOrWhiteSpace(respModel)) model = respModel;
                 CaptureUsage(root["usage"]);
@@ -861,6 +1036,11 @@ namespace CodexCliProfileManager
                     if (n is XmlElement) { firstChoice = (XmlElement)n; break; }
                 }
                 if (firstChoice == null) return;
+
+                string finishReason = ReadString(firstChoice, "finish_reason");
+                if (String.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase))
+                    truncatedByLength = true;
+
                 XmlElement message = firstChoice["message"];
                 if (message == null || message.GetAttribute("type") != "object") return;
 
@@ -894,6 +1074,31 @@ namespace CodexCliProfileManager
                         }
                     }
                 }
+            }
+
+            private bool TryCaptureUpstreamError(XmlElement root)
+            {
+                if (root == null) return false;
+                XmlElement errEl = root["error"];
+                if (errEl == null || errEl.GetAttribute("type") == "null") return false;
+                if (errEl.GetAttribute("type") == "string")
+                {
+                    string msg = (errEl.InnerText ?? "").Trim();
+                    if (msg.Length > 0)
+                    {
+                        streamErrorMessage = msg;
+                        return true;
+                    }
+                }
+                else if (errEl.GetAttribute("type") == "object")
+                {
+                    string msg = ReadString(errEl, "message");
+                    if (String.IsNullOrWhiteSpace(msg)) msg = ReadString(errEl, "code");
+                    if (String.IsNullOrWhiteSpace(msg)) msg = "Upstream Chat Completions stream returned an error.";
+                    streamErrorMessage = msg;
+                    return true;
+                }
+                return false;
             }
 
             private void AppendReasoningDelta(string delta)
@@ -1001,17 +1206,23 @@ namespace CodexCliProfileManager
                 string argsPart = fn == null ? "" : ReadString(fn, "arguments");
 
                 ActiveToolCall state = GetOrCreateToolCall(index, id, namePart);
-                if (!String.IsNullOrEmpty(namePart) && String.IsNullOrEmpty(state.Name))
-                    state.Name = namePart;
 
-                if (!String.IsNullOrEmpty(state.Name))
+                // 仅当收到首个参数分片（表明函数名已完整接收）时才发出 output_item.added，
+                // 避免上游把函数名拆成多个 SSE chunk 时提前锁定截断名称（无参工具会在 EmitCompleted 统一发出）。
+                if (!String.IsNullOrEmpty(state.Name) && !String.IsNullOrEmpty(argsPart))
                     EnsureToolCallAdded(state);
 
                 if (!String.IsNullOrEmpty(argsPart))
                 {
-                    state.Arguments.Append(argsPart);
                     if (state.AddedEmitted)
+                    {
+                        state.Arguments.Append(argsPart);
                         EmitToolCallArgumentsDelta(state, argsPart);
+                    }
+                    else
+                    {
+                        state.Arguments.Append(argsPart);
+                    }
                 }
             }
 
@@ -1066,6 +1277,14 @@ namespace CodexCliProfileManager
             {
                 CloseReasoningIfOpen();
                 CloseMessageIfOpen();
+
+                if (HasStreamError)
+                {
+                    EmitSse("response.failed",
+                        "{\"type\":\"response.failed\",\"response\":" + BuildTerminalResponseObjectJson() + "}");
+                    return;
+                }
+
                 foreach (ActiveToolCall tc in orderedToolCalls)
                 {
                     if (tc.DoneEmitted) continue;
@@ -1087,19 +1306,42 @@ namespace CodexCliProfileManager
                         ",\"item\":" + itemJson + "}");
                 }
 
+                if (truncatedByLength)
+                {
+                    EmitSse("response.incomplete",
+                        "{\"type\":\"response.incomplete\",\"response\":" + BuildTerminalResponseObjectJson() + "}");
+                    return;
+                }
+
                 EmitSse("response.completed",
-                    "{\"type\":\"response.completed\",\"response\":" + BuildCompletedResponseObjectJson() + "}");
+                    "{\"type\":\"response.completed\",\"response\":" + BuildTerminalResponseObjectJson() + "}");
             }
 
-            public string BuildCompletedResponseObjectJson()
+            public string BuildTerminalResponseObjectJson()
             {
                 if (totalTokens == 0 && (inputTokens > 0 || outputTokens > 0))
                     totalTokens = inputTokens + outputTokens;
+
+                string status = HasStreamError
+                    ? "failed"
+                    : (truncatedByLength ? "incomplete" : "completed");
+
                 var sb = new StringBuilder();
                 sb.Append("{\"id\":").Append(TomlGenerator.JsonString(responseId))
-                    .Append(",\"object\":\"response\",\"status\":\"completed\",\"model\":")
-                    .Append(TomlGenerator.JsonString(model))
-                    .Append(",\"output\":[");
+                    .Append(",\"object\":\"response\",\"status\":").Append(TomlGenerator.JsonString(status))
+                    .Append(",\"model\":").Append(TomlGenerator.JsonString(model));
+
+                if (HasStreamError)
+                {
+                    sb.Append(",\"error\":{\"code\":\"upstream_error\",\"message\":")
+                        .Append(TomlGenerator.JsonString(streamErrorMessage)).Append('}');
+                }
+                else if (truncatedByLength)
+                {
+                    sb.Append(",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
+                }
+
+                sb.Append(",\"output\":[");
                 for (int i = 0; i < completedOutputItems.Count; i++)
                 {
                     if (i > 0) sb.Append(',');
@@ -1153,7 +1395,8 @@ namespace CodexCliProfileManager
                 if (n <= 0) return null;
                 raw.Write(buf, 0, n);
                 headerEnd = FindHeaderTerminator(raw.GetBuffer(), (int)raw.Length);
-                if (raw.Length > 1024 * 1024) return null;
+                if (headerEnd < 0 && raw.Length > 256 * 1024)
+                    throw new PayloadTooLargeException("HTTP request header exceeds 256 KB limit.");
             }
 
             string headerBlock = Encoding.ASCII.GetString(raw.GetBuffer(), 0, headerEnd);
@@ -1187,10 +1430,19 @@ namespace CodexCliProfileManager
                 return req;
             }
 
-            int contentLength = 0;
+            long contentLength = 0;
             string clHeader;
             if (req.Headers.TryGetValue("content-length", out clHeader))
-                Int32.TryParse(clHeader, out contentLength);
+            {
+                if (!Int64.TryParse(clHeader.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out contentLength) ||
+                    contentLength < 0)
+                {
+                    contentLength = 0;
+                }
+            }
+
+            if (contentLength > MaxRequestBodyBytes)
+                throw new PayloadTooLargeException("HTTP request body exceeds 64 MB safety limit.");
 
             if (contentLength <= 0)
             {
@@ -1198,12 +1450,13 @@ namespace CodexCliProfileManager
                 return req;
             }
 
-            byte[] body = new byte[contentLength];
-            int copied = Math.Min(alreadyRead, contentLength);
+            int targetLength = (int)contentLength;
+            byte[] body = new byte[targetLength];
+            int copied = Math.Min(alreadyRead, targetLength);
             if (copied > 0) Buffer.BlockCopy(raw.GetBuffer(), bodyOffset, body, 0, copied);
-            while (copied < contentLength)
+            while (copied < targetLength)
             {
-                int n = stream.Read(body, copied, contentLength - copied);
+                int n = stream.Read(body, copied, targetLength - copied);
                 if (n <= 0) break;
                 copied += n;
             }
@@ -1226,6 +1479,8 @@ namespace CodexCliProfileManager
                     int n = stream.Read(temp, 0, temp.Length);
                     if (n <= 0) return output.ToArray();
                     for (int i = 0; i < n; i++) buffer.Add(temp[i]);
+                    if (buffer.Count > MaxRequestBodyBytes)
+                        throw new PayloadTooLargeException("Chunked HTTP body exceeds 64 MB safety limit.");
                 }
                 string sizeLine = Encoding.ASCII.GetString(buffer.GetRange(0, lineEnd).ToArray()).Trim();
                 buffer.RemoveRange(0, lineEnd + 2);
@@ -1235,6 +1490,9 @@ namespace CodexCliProfileManager
                 if (!Int32.TryParse(sizeLine, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out chunkSize) ||
                     chunkSize <= 0)
                     break;
+
+                if (output.Length + chunkSize > MaxRequestBodyBytes)
+                    throw new PayloadTooLargeException("Chunked HTTP body exceeds 64 MB safety limit.");
 
                 while (buffer.Count < chunkSize + 2)
                 {
@@ -1452,7 +1710,13 @@ namespace CodexCliProfileManager
         private static void EnsureTls()
         {
             if (tlsConfigured) return;
-            try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; }
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 64)
+                    ServicePointManager.DefaultConnectionLimit = 64;
+                ServicePointManager.Expect100Continue = false;
+            }
             catch { }
             tlsConfigured = true;
         }

@@ -1,23 +1,18 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.IO;
 
 namespace CodexCliProfileManager
 {
     /// <summary>
-    /// Unix 执行环境（Git Bash）支持：bash.exe 探测（规避 WSL 入口）、
-    /// 子进程 PATH 前置与写入 Profile 的模型引导指令。
+    /// Unix 执行环境（Git Bash）与进程内极速 PATH 搜索支持：
+    /// 彻底移除同步 where.exe 子进程调用，毫秒级定位可执行文件并主动规避 WSL bash.exe。
     /// </summary>
     internal static class ShellEnvironment
     {
         /// <summary>载入 Profile 时用于识别 Unix 引导指令的标记词。</summary>
         public const string InstructionsMarker = "Git Bash";
 
-        /// <summary>
-        /// 写入 Profile 的模型引导指令。覆盖 codex 的三种命令工具形态：
-        /// exec_command（shell 参数）、shell（argv 前缀）、shell_command（bash -lc 前缀）。
-        /// </summary>
         public static string BuildUnixInstructions()
         {
             return "This machine provides a Unix execution environment through Git Bash. " +
@@ -30,15 +25,23 @@ namespace CodexCliProfileManager
                 "and prefer Unix tools (ls, grep, sed, awk, find) with pipes and redirection.";
         }
 
-        /// <summary>判断某 bash.exe 路径是否为 WSL 入口（System32 下的 bash.exe 指向 Linux 子系统）。</summary>
+        /// <summary>判断某 bash.exe 路径是否为 WSL 入口（System32 / Sysnative / WindowsApps 下的 bash.exe 指向 Linux 子系统）。</summary>
         public static bool IsWslBash(string path)
         {
             if (String.IsNullOrWhiteSpace(path)) return true;
             try
             {
-                string directory = Path.GetDirectoryName(Path.GetFullPath(path.Trim()));
-                return String.Equals(directory, Environment.SystemDirectory,
-                    StringComparison.OrdinalIgnoreCase);
+                string full = Path.GetFullPath(path.Trim());
+                string directory = Path.GetDirectoryName(full);
+                if (String.Equals(directory, Environment.SystemDirectory, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                if (!String.IsNullOrEmpty(winDir) &&
+                    String.Equals(directory, Path.Combine(winDir, "Sysnative"), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (full.IndexOf(@"\Microsoft\WindowsApps\bash.exe", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                return false;
             }
             catch
             {
@@ -65,21 +68,45 @@ namespace CodexCliProfileManager
             return candidates;
         }
 
-        /// <summary>
-        /// 查找 Git Bash；找不到（或只剩 WSL 的 bash）返回 null。
-        /// PATH 上的 shim（chocolatey/scoop shims）也可用：bash -l 登录 shell 会自行
-        /// 加载 Git 安装根的 usr/bin 工具链，因此 shim 场景仍能获得完整 Unix 工具。
-        /// </summary>
+        /// <summary>进程内扫描 PATH 查找首个满足条件的可执行文件，零子进程开销。</summary>
+        public static string SearchPathExecutable(string[] candidateFileNames, Predicate<string> accept = null,
+            string pathEnvOverride = null)
+        {
+            if (candidateFileNames == null || candidateFileNames.Length == 0) return null;
+            string rawPath = pathEnvOverride ?? (Environment.GetEnvironmentVariable("PATH") ?? "");
+            if (rawPath.Length == 0) return null;
+
+            string[] dirs = rawPath.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string rawDir in dirs)
+            {
+                string dir = rawDir.Trim().Trim('"');
+                if (dir.Length == 0) continue;
+                try
+                {
+                    string expanded = Environment.ExpandEnvironmentVariables(dir);
+                    foreach (string fileName in candidateFileNames)
+                    {
+                        string candidate = Path.Combine(expanded, fileName);
+                        if (!File.Exists(candidate)) continue;
+                        if (accept != null && !accept(candidate)) continue;
+                        return Path.GetFullPath(candidate);
+                    }
+                }
+                catch
+                {
+                }
+            }
+            return null;
+        }
+
+        /// <summary>查找 Git Bash；找不到（或只剩 WSL 的 bash）返回 null。</summary>
         public static string FindGitBash()
         {
             foreach (string candidate in GetBashCandidates())
                 if (File.Exists(candidate))
                     return candidate;
 
-            foreach (string line in RunWhereBash())
-                if (File.Exists(line))
-                    return line;
-            return null;
+            return SearchPathExecutable(new[] { "bash.exe" }, delegate(string p) { return !IsWslBash(p); });
         }
 
         /// <summary>
@@ -104,14 +131,12 @@ namespace CodexCliProfileManager
                     : Path.GetFileName(parent.TrimEnd('\\', '/'));
                 if (String.Equals(grandParentName, "usr", StringComparison.OrdinalIgnoreCase))
                 {
-                    // <Git>\usr\bin\bash.exe
                     string gitRoot = Path.GetDirectoryName(parent);
                     usrBin = directory;
                     if (gitRoot != null) bin = Path.Combine(gitRoot, "bin");
                 }
                 else
                 {
-                    // <Git>\bin\bash.exe（含 scoop 的 current\bin）
                     usrBin = Path.Combine(parent, "usr", "bin");
                     bin = directory;
                 }
@@ -133,36 +158,6 @@ namespace CodexCliProfileManager
         private static void AddCandidate(List<string> candidates, string path)
         {
             if (!String.IsNullOrWhiteSpace(path)) candidates.Add(path);
-        }
-
-        private static List<string> RunWhereBash()
-        {
-            var result = new List<string>();
-            try
-            {
-                var psi = new ProcessStartInfo();
-                psi.FileName = "where.exe";
-                psi.Arguments = "bash.exe";
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                psi.RedirectStandardOutput = true;
-                using (var process = Process.Start(psi))
-                {
-                    string output = process.StandardOutput.ReadToEnd();
-                    process.WaitForExit(3000);
-                    foreach (string line in output.Split(new[] { '\r', '\n' },
-                        StringSplitOptions.RemoveEmptyEntries))
-                    {
-                        string trimmed = line.Trim();
-                        if (trimmed.Length > 0 && !IsWslBash(trimmed))
-                            result.Add(trimmed);
-                    }
-                }
-            }
-            catch
-            {
-            }
-            return result;
         }
     }
 }

@@ -18,7 +18,7 @@ namespace CodexCliProfileManager
         public string Output = "";
     }
 
-    /// <summary>codex.exe 查找、子进程环境注入、启动与配置验证。</summary>
+    /// <summary>codex.exe / codex.cmd 进程内极速查找、多终端宿主启动、子进程环境注入与配置验证。</summary>
     internal static class CodexLauncher
     {
         private const int SessionCommandTimeoutMs = 60000;
@@ -27,32 +27,47 @@ namespace CodexCliProfileManager
         {
             if (!String.IsNullOrWhiteSpace(configuredPath))
             {
-                string configured = Path.GetFullPath(configuredPath.Trim());
+                string configured = Path.GetFullPath(Environment.ExpandEnvironmentVariables(configuredPath.Trim().Trim('"')));
                 if (!File.Exists(configured))
                     throw new FileNotFoundException("指定的 Codex 可执行文件不存在。", configured);
                 return configured;
             }
 
-            string known = Path.Combine(
+            string desktopBin = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Programs", "OpenAI", "Codex", "bin", "codex.exe");
-            if (File.Exists(known)) return known;
+            if (File.Exists(desktopBin)) return desktopBin;
 
-            var psi = new ProcessStartInfo();
-            psi.FileName = "where.exe";
-            psi.Arguments = "codex.exe";
-            psi.UseShellExecute = false;
-            psi.CreateNoWindow = true;
-            psi.RedirectStandardOutput = true;
-            using (var process = Process.Start(psi))
+            string foundInPath = ShellEnvironment.SearchPathExecutable(new[] { "codex.exe", "codex.cmd" });
+            if (!String.IsNullOrEmpty(foundInPath)) return foundInPath;
+
+            string npmCmd = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "npm", "codex.cmd");
+            if (File.Exists(npmCmd)) return npmCmd;
+
+            throw new FileNotFoundException("找不到 codex.exe 或 codex.cmd，请先安装 Codex CLI。");
+        }
+
+        private static bool IsBatchWrapper(string executablePath)
+        {
+            return !String.IsNullOrEmpty(executablePath) &&
+                (executablePath.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) ||
+                 executablePath.EndsWith(".bat", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void AssignExecutableAndArguments(ProcessStartInfo psi, string executablePath, string rawArguments)
+        {
+            if (IsBatchWrapper(executablePath))
             {
-                string output = process.StandardOutput.ReadToEnd();
-                process.WaitForExit();
-                foreach (string line in output.Split(new[] { '\r', '\n' },
-                    StringSplitOptions.RemoveEmptyEntries))
-                    if (File.Exists(line.Trim())) return line.Trim();
+                psi.FileName = "cmd.exe";
+                psi.Arguments = "/d /s /c \"\"" + executablePath + "\" " + (rawArguments ?? "") + "\"";
             }
-            throw new FileNotFoundException("找不到 codex.exe，请先安装 Codex CLI。");
+            else
+            {
+                psi.FileName = executablePath;
+                psi.Arguments = rawArguments ?? "";
+            }
         }
 
         /// <summary>把模型目录路径与（可选的）解密 API Key 注入新启动的子进程环境。</summary>
@@ -60,21 +75,17 @@ namespace CodexCliProfileManager
             string modelCatalogPath)
         {
             psi.EnvironmentVariables["CODEX_CLI_PM_MODEL_CATALOG"] = modelCatalogPath;
-            if (!settings.CustomProviderMode || String.IsNullOrWhiteSpace(settings.MainApiKey))
+            string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
+            if (!settings.CustomProviderMode || String.IsNullOrWhiteSpace(cleanedKey))
                 return;
-            psi.EnvironmentVariables[TomlGenerator.GetEffectiveMainKeyEnvName(settings)] =
-                settings.MainApiKey;
+            psi.EnvironmentVariables[TomlGenerator.GetEffectiveMainKeyEnvName(settings)] = cleanedKey;
         }
 
-        /// <summary>
-        /// Unix 执行环境：解析 bash.exe（指定路径或自动检测），把 Git 的工具目录前置到
-        /// 子进程 PATH。仅影响该子进程，不修改系统环境。
-        /// </summary>
         public static string ResolveBashPath(AppSettings settings)
         {
             if (!String.IsNullOrWhiteSpace(settings.BashPath))
             {
-                string configured = settings.BashPath.Trim();
+                string configured = Environment.ExpandEnvironmentVariables(settings.BashPath.Trim().Trim('"'));
                 if (!File.Exists(configured))
                     throw new FileNotFoundException("指定的 bash.exe 不存在：" + configured);
                 return configured;
@@ -95,12 +106,6 @@ namespace CodexCliProfileManager
                 bashPath, Environment.GetEnvironmentVariable("PATH"));
         }
 
-        /// <summary>
-        /// 彻底会话隔离：开关开启时给子进程注入 CODEX_HOME=&lt;独立目录&gt;（仅该子进程生效，
-        /// 不修改系统/用户环境变量）。codex 要求该目录已存在，因此这里顺带创建。
-        /// 开关关闭时不触碰 CODEX_HOME，子进程沿用本程序继承到的环境。
-        /// 返回注入的目录；未注入时返回 null。
-        /// </summary>
         public static string ApplySessionIsolation(ProcessStartInfo psi, AppSettings settings)
         {
             if (!settings.SessionIsolationEnabled) return null;
@@ -111,7 +116,6 @@ namespace CodexCliProfileManager
             return home;
         }
 
-        /// <summary>全部子进程（启动 / 验证 / 会话管理命令）共用的环境注入。</summary>
         public static void ApplyChildEnvironment(ProcessStartInfo psi, AppSettings settings,
             string modelCatalogPath)
         {
@@ -137,7 +141,6 @@ namespace CodexCliProfileManager
             return new List<string> { "fork", RequireSessionId(sessionId) };
         }
 
-        /// <summary>delete 默认会交互确认；--force 跳过（要求 SESSION 为 UUID）。</summary>
         public static List<string> DeleteArguments(string sessionId)
         {
             return new List<string> { "delete", "--force", RequireSessionId(sessionId) };
@@ -151,11 +154,6 @@ namespace CodexCliProfileManager
             return id;
         }
 
-        /// <summary>
-        /// 拼装交互式启动的完整参数：--profile &lt;名称&gt; [权限参数…] [--no-alt-screen] [额外参数…] [子命令…]。
-        /// --profile 等为全局 flag，放在子命令（resume/fork）之前；子命令参数由本程序生成，
-        /// 不会再带 --profile，因此两者不会冲突。
-        /// </summary>
         public static List<string> BuildLaunchArguments(AppSettings settings,
             IList<string> sessionArguments)
         {
@@ -179,7 +177,6 @@ namespace CodexCliProfileManager
             return arguments;
         }
 
-        /// <summary>resume/fork 的工作目录：优先会话原 cwd，不存在时回退用户配置的目录。</summary>
         public static string ResolveSessionWorkDir(string sessionCwd, string fallbackWorkDir)
         {
             if (!String.IsNullOrWhiteSpace(sessionCwd))
@@ -201,10 +198,8 @@ namespace CodexCliProfileManager
         }
 
         /// <summary>
-        /// 在新的 PowerShell 窗口中启动 codex。sessionArguments 为可选的会话子命令
-        /// （resume &lt;id&gt; / fork &lt;id&gt; / resume --last）；sessionCwd 为会话原工作目录。
-        /// 若启用 Chat Completions 兼容模式，会在该 PowerShell 窗口内自动托管一个隐藏伴随桥接进程，
-        /// 关掉配置器主界面不受影响，CLI 窗口关闭时自动回收。
+        /// 按用户首选终端宿主（自动 / Windows Terminal / PowerShell 7 / Windows PowerShell）启动 codex。
+        /// Chat Completions 模式自动生成一次性本地会话令牌并注入伴随桥接进程。
         /// </summary>
         public static void Launch(AppSettings settings, string modelCatalogPath,
             IList<string> sessionArguments, string sessionCwd)
@@ -219,9 +214,14 @@ namespace CodexCliProfileManager
                   "Set-Location -LiteralPath '" + PsSingle(workDir) + "'; " +
                   "& '" + PsSingle(codex) + "' " + BuildPowerShellArguments(launchArguments);
             string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
+            string hostExecutable;
+            string hostArguments;
+            ResolveTerminalHostCommand(settings.TerminalHost, workDir, encoded, out hostExecutable, out hostArguments);
+
             var psi = new ProcessStartInfo();
-            psi.FileName = "powershell.exe";
-            psi.Arguments = "-NoExit -EncodedCommand " + encoded;
+            psi.FileName = hostExecutable;
+            psi.Arguments = hostArguments;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = false;
             psi.WindowStyle = ProcessWindowStyle.Normal;
@@ -229,13 +229,77 @@ namespace CodexCliProfileManager
             ApplyChildEnvironment(psi, settings, modelCatalogPath);
             if (settings.ChatCompletionsMode)
             {
-                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamEnvName] = (settings.BaseUrl ?? "").Trim();
-                psi.EnvironmentVariables[ChatCompletionsBridge.KeyEnvPointerName] =
-                    TomlGenerator.GetEffectiveMainKeyEnvName(settings);
+                string keyEnv = TomlGenerator.GetEffectiveMainKeyEnvName(settings);
+                string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
+                string effectiveKey = !String.IsNullOrWhiteSpace(cleanedKey)
+                    ? cleanedKey
+                    : AppSettings.CleanApiKey(Environment.GetEnvironmentVariable(keyEnv) ?? "");
+
+                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamEnvName] =
+                    AppSettings.CleanBaseUrl(settings.BaseUrl);
+                psi.EnvironmentVariables[ChatCompletionsBridge.KeyEnvPointerName] = keyEnv;
+                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamKeyEnvName] = effectiveKey;
+                psi.EnvironmentVariables[ChatCompletionsBridge.LocalTokenEnvName] =
+                    ChatCompletionsBridge.GenerateSessionToken();
             }
             using (Process.Start(psi))
             {
             }
+        }
+
+        internal static void ResolveTerminalHostCommand(string preferredHost, string workDir,
+            string encodedPowerShellCommand, out string executable, out string arguments)
+        {
+            string mode = AppSettings.NormalizeTerminalHost(preferredHost);
+            string pwsh = FindPowerShell7();
+            string winPs = "powershell.exe";
+
+            if (mode == AppSettings.TerminalWindowsPowerShell)
+            {
+                executable = winPs;
+                arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+                return;
+            }
+
+            if (mode == AppSettings.TerminalPowerShell7)
+            {
+                executable = !String.IsNullOrEmpty(pwsh) ? pwsh : winPs;
+                arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+                return;
+            }
+
+            string shellExe = !String.IsNullOrEmpty(pwsh) ? pwsh : winPs;
+            string wt = (mode == AppSettings.TerminalWindowsTerminal || mode == AppSettings.TerminalAuto)
+                ? FindWindowsTerminal()
+                : null;
+            if (!String.IsNullOrEmpty(wt))
+            {
+                executable = wt;
+                arguments = "-w 0 nt -d " + QuoteArg(workDir) + " " + QuoteArg(shellExe) +
+                    " -NoExit -EncodedCommand " + encodedPowerShellCommand;
+                return;
+            }
+
+            executable = shellExe;
+            arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+        }
+
+        internal static string FindWindowsTerminal()
+        {
+            string winAppsWt = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft", "WindowsApps", "wt.exe");
+            if (File.Exists(winAppsWt)) return winAppsWt;
+            return ShellEnvironment.SearchPathExecutable(new[] { "wt.exe" });
+        }
+
+        internal static string FindPowerShell7()
+        {
+            string progFilesPwsh = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "PowerShell", "7", "pwsh.exe");
+            if (File.Exists(progFilesPwsh)) return progFilesPwsh;
+            return ShellEnvironment.SearchPathExecutable(new[] { "pwsh.exe" });
         }
 
         internal static string BuildChatBridgeLaunchScript(string codexExe, string profile, string workDir,
@@ -258,18 +322,22 @@ namespace CodexCliProfileManager
             sb.Append("$bridgeProc = [System.Diagnostics.Process]::Start($bp); ");
             sb.Append("try { ");
             sb.Append("$bridgePort = ''; ");
-            sb.Append("for ($i = 0; $i -lt 100; $i++) { ");
+            sb.Append("for ($i = 0; $i -lt 120; $i++) { ");
             sb.Append("if (Test-Path -LiteralPath $bridgePortFile) { $bridgePort = (Get-Content -LiteralPath $bridgePortFile -Raw -ErrorAction SilentlyContinue).Trim(); if ($bridgePort.Length -gt 0) { break } } ");
             sb.Append("if ($bridgeProc.HasExited) { throw '内置 Chat Completions 桥接进程启动失败。' } ");
             sb.Append("Start-Sleep -Milliseconds 50 ");
             sb.Append("} ");
             sb.Append("Remove-Item -LiteralPath $bridgePortFile -Force -ErrorAction SilentlyContinue; ");
+            sb.Append("Remove-Item Env:\\").Append(ChatCompletionsBridge.UpstreamKeyEnvName)
+                .Append(" -ErrorAction SilentlyContinue; ");
             sb.Append("if (-not $bridgePort) { throw '内置 Chat Completions 桥接启动超时。' } ");
             sb.Append("Write-Host ('[Chat Bridge] http://127.0.0.1:' + $bridgePort + '/v1 -> ' + $env:CODEX_CLI_PM_BRIDGE_UPSTREAM) -ForegroundColor DarkCyan; ");
             sb.Append("$bridgeOverride = 'model_providers.").Append(PsSingle(providerId))
                 .Append(".base_url=\"http://127.0.0.1:' + $bridgePort + '/v1\"'; ");
+            sb.Append("$bridgeKeyOverride = 'model_providers.").Append(PsSingle(providerId))
+                .Append(".env_key=\"").Append(ChatCompletionsBridge.LocalTokenEnvName).Append("\"'; ");
             sb.Append("& '").Append(PsSingle(codexExe)).Append("' ").Append(preArgs)
-                .Append(" '-c' $bridgeOverride");
+                .Append(" '-c' $bridgeOverride '-c' $bridgeKeyOverride");
             if (postArgs.Length > 0) sb.Append(' ').Append(postArgs);
             sb.Append("; } finally { ");
             sb.Append("Remove-Item -LiteralPath $bridgePortFile -Force -ErrorAction SilentlyContinue; ");
@@ -282,8 +350,8 @@ namespace CodexCliProfileManager
             string modelCatalogPath, string arguments)
         {
             var psi = new ProcessStartInfo();
-            psi.FileName = FindCodexExe(settings.CodexPath);
-            psi.Arguments = arguments;
+            string codex = FindCodexExe(settings.CodexPath);
+            AssignExecutableAndArguments(psi, codex, arguments);
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardInput = true;
@@ -388,14 +456,12 @@ namespace CodexCliProfileManager
             return null;
         }
 
-        /// <summary>后台运行本地会话命令，不加载模型 Profile，保留 codex 的退出码和输出。</summary>
         public static SessionCommandResult RunSessionCommand(AppSettings settings,
             string modelCatalogPath, IList<string> arguments)
         {
             return RunSessionCommand(settings, modelCatalogPath, null, arguments);
         }
 
-        /// <summary>后台运行本地会话命令；传入 home 时显式锁定 CODEX_HOME，避免与当前表单错位。</summary>
         public static SessionCommandResult RunSessionCommand(AppSettings settings,
             string modelCatalogPath, string home, IList<string> arguments,
             CancellationToken cancellationToken = default(CancellationToken))
@@ -419,7 +485,6 @@ namespace CodexCliProfileManager
                 };
                 process.Start();
                 process.BeginErrorReadLine();
-                // 关闭 stdin：万一命令想交互确认，立即读到 EOF 而不是挂起。
                 try { process.StandardInput.Close(); }
                 catch { }
                 Task<string> stdout = process.StandardOutput.ReadToEndAsync();
@@ -434,7 +499,7 @@ namespace CodexCliProfileManager
                     TryKillProcess(process);
                     throw new TimeoutException("codex " + psi.Arguments + " 超过 60 秒未结束。");
                 }
-                process.WaitForExit();   // 等待异步 stderr 读完
+                process.WaitForExit();
                 string output = stdout.Wait(5000) ? stdout.Result : "";
                 result.ExitCode = process.ExitCode;
                 lock (error) result.Output = (output + "\r\n" + error).Trim();
@@ -442,12 +507,6 @@ namespace CodexCliProfileManager
             return result;
         }
 
-        /// <summary>
-        /// 配置子进程输出按 UTF-8 读取。codex 输出 UTF-8，而 .NET Framework 重定向流
-        /// 默认按系统 ANSI 代码页（中文系统为 GBK）解码，会产生乱码。
-        /// 注意：仅用于确定输出 UTF-8 的程序（codex）；where.exe 等按控制台代码页
-        /// 输出的程序应保持默认编码。
-        /// </summary>
         public static void ConfigureUtf8Capture(ProcessStartInfo psi)
         {
             psi.RedirectStandardOutput = true;
@@ -456,13 +515,11 @@ namespace CodexCliProfileManager
             psi.StandardErrorEncoding = Encoding.UTF8;
         }
 
-        /// <summary>运行一次 codex exec 验证配置；成功返回组合输出，失败抛异常。</summary>
         public static string Validate(AppSettings settings, string modelCatalogPath)
         {
             return Validate(settings, modelCatalogPath, CancellationToken.None);
         }
 
-        /// <summary>运行一次可取消的 codex exec 验证配置；取消时立刻终止子进程。</summary>
         public static string Validate(AppSettings settings, string modelCatalogPath,
             CancellationToken cancellationToken)
         {
@@ -472,30 +529,39 @@ namespace CodexCliProfileManager
             try
             {
                 string overridePart = "";
+                string localToken = null;
                 if (settings.ChatCompletionsMode)
                 {
                     string keyEnv = TomlGenerator.GetEffectiveMainKeyEnvName(settings);
-                    string effectiveKey = !String.IsNullOrWhiteSpace(settings.MainApiKey)
-                        ? settings.MainApiKey
-                        : (Environment.GetEnvironmentVariable(keyEnv) ?? "");
-                    bridge = new ChatCompletionsBridge(settings.BaseUrl, effectiveKey);
+                    string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
+                    string effectiveKey = !String.IsNullOrWhiteSpace(cleanedKey)
+                        ? cleanedKey
+                        : AppSettings.CleanApiKey(Environment.GetEnvironmentVariable(keyEnv) ?? "");
+                    localToken = ChatCompletionsBridge.GenerateSessionToken();
+                    bridge = new ChatCompletionsBridge(AppSettings.CleanBaseUrl(settings.BaseUrl), effectiveKey, localToken);
                     overridePart = " -c " + QuoteArg(
                         "model_providers." + settings.ProviderId.Trim() + ".base_url=" +
-                        TomlGenerator.TomlString(bridge.LocalBaseUrl));
+                        TomlGenerator.TomlString(bridge.LocalBaseUrl)) +
+                        " -c " + QuoteArg(
+                        "model_providers." + settings.ProviderId.Trim() + ".env_key=" +
+                        TomlGenerator.TomlString(ChatCompletionsBridge.LocalTokenEnvName));
                 }
 
                 var psi = new ProcessStartInfo();
-                psi.FileName = codex;
-                psi.Arguments = "exec --profile " + QuoteArg(settings.Profile.Trim()) +
+                string rawArgs = "exec --profile " + QuoteArg(settings.Profile.Trim()) +
                     overridePart +
                     " -s read-only --skip-git-repo-check --ephemeral --color never " +
                     QuoteArg("只回复 CONFIG_OK，不要调用任何工具。");
+                AssignExecutableAndArguments(psi, codex, rawArgs);
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
                 ConfigureUtf8Capture(psi);
                 psi.RedirectStandardInput = true;
                 psi.WorkingDirectory = settings.WorkDir.Trim();
                 ApplyChildEnvironment(psi, settings, modelCatalogPath);
+                if (!String.IsNullOrEmpty(localToken))
+                    psi.EnvironmentVariables[ChatCompletionsBridge.LocalTokenEnvName] = localToken;
+
                 using (var process = Process.Start(psi))
                 using (cancellationToken.Register(delegate { TryKillProcess(process); }))
                 {

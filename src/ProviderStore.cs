@@ -124,8 +124,28 @@ namespace CodexCliProfileManager
                     .Append(EncodeField(preset.ProtectedApiKey)).Append('|')
                     .AppendLine(EncodeField(modeTag));
             }
-            AtomicFile.WriteAllText(providersPath, sb.ToString());
+            AtomicFile.WriteAllText(providersPath, sb.ToString(), false);
             ExportModelCatalog();
+        }
+
+        /// <summary>按提供商 ID（及可选 Base URL）查找任一候选条目，用于载入 Profile 时自动回填已存密钥。</summary>
+        public ProviderPreset FindFirstByProviderId(string providerId, string baseUrl = null)
+        {
+            if (String.IsNullOrWhiteSpace(providerId)) return null;
+            ProviderPreset idMatch = null;
+            foreach (ProviderPreset preset in presets)
+            {
+                if (!String.Equals(preset.ProviderId, providerId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (idMatch == null) idMatch = preset;
+                if (!String.IsNullOrWhiteSpace(baseUrl) &&
+                    String.Equals(NormalizeBaseUrl(preset.BaseUrl), NormalizeBaseUrl(baseUrl),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return preset;
+                }
+            }
+            return idMatch;
         }
 
         public ProviderPreset Find(string providerId, string model)
@@ -281,7 +301,7 @@ namespace CodexCliProfileManager
                 sb.AppendLine();
                 sb.AppendLine("  ]");
                 sb.AppendLine("}");
-                AtomicFile.WriteAllText(modelCatalogPath, sb.ToString());
+                AtomicFile.WriteAllText(modelCatalogPath, sb.ToString(), false);
             }
             catch (Exception ex)
             {
@@ -315,7 +335,7 @@ namespace CodexCliProfileManager
             sb.AppendLine();
             sb.AppendLine("  ]");
             sb.AppendLine("}");
-            AtomicFile.WriteAllText(fetchedModelsPath, sb.ToString());
+            AtomicFile.WriteAllText(fetchedModelsPath, sb.ToString(), false);
         }
 
         /// <summary>使用 .NET 内置 JSON 读取器解析 fetched-models.v1.json。</summary>

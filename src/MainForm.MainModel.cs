@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Text;
@@ -26,22 +27,22 @@ namespace CodexCliProfileManager
                 "独立保存为 <名称>.config.toml，不会修改 Codex 桌面端全局配置。", 1);
 
             lblProfilePath = new Label();
-            lblProfilePath.ForeColor = Muted;
-            lblProfilePath.AutoSize = false;
-            lblProfilePath.AutoEllipsis = true;
-            lblProfilePath.Dock = DockStyle.Fill;
-            lblProfilePath.Padding = new Padding(3, 0, 0, 0);
+            lblProfilePath.ForeColor = currentPalette.Muted;
+            lblProfilePath.AutoSize = true;
+            lblProfilePath.Dock = DockStyle.Top;
+            lblProfilePath.Padding = new Padding(3, 0, 0, 4);
+            lblProfilePath.Tag = "adaptive-field|muted";
             form.RowCount = 3;
-            form.RowStyles.Add(new RowStyle(SizeType.Absolute, 20F));
+            form.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             form.Controls.Add(lblProfilePath, 1, 2);
 
             AddSection(form, "模型与提供商", 3);
             cmbSavedProvider = new NoWheelComboBox();
             cmbSavedProvider.DropDownStyle = ComboBoxStyle.DropDownList;
             cmbSavedProvider.SelectedIndexChanged += delegate { SavedProviderChanged(); };
-            var btnSaveProvider = MakeButton("保存 API/模型", AccentSurface, Accent, 108);
+            var btnSaveProvider = MakeThemedButton("保存 API/模型", ButtonRole.SoftAccent, 108, 28);
             btnSaveProvider.Click += delegate { SaveCurrentProviderPreset(); };
-            var btnDeleteProvider = MakeButton("删除", NeutralSurface, WarningInk, 68);
+            var btnDeleteProvider = MakeThemedButton("删除", ButtonRole.Warning, 66, 28);
             btnDeleteProvider.Click += delegate { DeleteSelectedProviderPreset(); };
             AddRow(form, "候选 API/模型",
                 MakeInlineFieldRow(cmbSavedProvider, btnSaveProvider, btnDeleteProvider),
@@ -72,8 +73,12 @@ namespace CodexCliProfileManager
                 MaxDropDownItems = 14,
                 Text = "deepseek-v4-flash"
             };
-            AddRow(form, "主模型 ID", cmbModel,
-                "可下拉选择或直接输入；第三方接口可点左下角「获取模型列表」，也可在下方 JSON 面板自定义常用模型列表。", 6);
+            var btnSearchModel = MakeThemedButton("搜索…", ButtonRole.Neutral, 68, 28);
+            btnSearchModel.Click += delegate { OpenModelSearchDialog(); };
+            var modelTips = new ToolTip();
+            modelTips.SetToolTip(btnSearchModel, "按关键词子串实时搜索模型列表（快捷键 Ctrl + F）");
+            AddRow(form, "主模型 ID", MakeInlineFieldRow(cmbModel, btnSearchModel),
+                "可下拉选择、直接输入或点「搜索…」过滤数百个模型；第三方接口可点左下角「获取模型列表」。", 6);
 
             txtBaseUrl = MakeTextBox("https://api.deepseek.com");
             txtBaseUrl.TextChanged += delegate
@@ -81,19 +86,23 @@ namespace CodexCliProfileManager
                 RefreshModelChoices();
                 OnMainModelFieldChanged();
             };
-            lblBaseUrlHint = AddRow(form, "API Base URL", txtBaseUrl,
+            var btnPasteUrl = MakeThemedButton("粘贴", ButtonRole.Neutral, 60, 28);
+            btnPasteUrl.Click += delegate { PasteCleanedBaseUrl(); };
+            lblBaseUrlHint = AddRow(form, "API Base URL", MakeInlineFieldRow(txtBaseUrl, btnPasteUrl),
                 "需兼容 OpenAI Responses API；填服务商给出的根地址或以 /v1 结尾的地址。", 7);
 
             var apiKeyPanel = new TableLayoutPanel();
-            apiKeyPanel.ColumnCount = 2;
+            apiKeyPanel.ColumnCount = 3;
             apiKeyPanel.RowCount = 1;
             apiKeyPanel.Dock = DockStyle.Top;
             apiKeyPanel.AutoSize = true;
             apiKeyPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             apiKeyPanel.Margin = new Padding(0, 1, 0, 2);
             apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86F));
+            apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            apiKeyPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             apiKeyPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
             txtMainApiKey = MakeTextBox("");
             txtMainApiKey.Dock = DockStyle.None;
             txtMainApiKey.Anchor = AnchorStyles.Left | AnchorStyles.Right;
@@ -104,6 +113,11 @@ namespace CodexCliProfileManager
                 if (chkJsonIncludeApiKey != null && chkJsonIncludeApiKey.Checked)
                     OnMainModelFieldChanged();
             };
+
+            var btnPasteKey = MakeThemedButton("粘贴", ButtonRole.Neutral, 60, 28);
+            btnPasteKey.Margin = new Padding(2, 2, 6, 2);
+            btnPasteKey.Click += delegate { PasteCleanedApiKey(); };
+
             chkShowMainApiKey = new CheckBox();
             chkShowMainApiKey.Text = "显示 Key";
             chkShowMainApiKey.AutoSize = true;
@@ -114,9 +128,10 @@ namespace CodexCliProfileManager
                 txtMainApiKey.UseSystemPasswordChar = !chkShowMainApiKey.Checked;
             };
             apiKeyPanel.Controls.Add(txtMainApiKey, 0, 0);
-            apiKeyPanel.Controls.Add(chkShowMainApiKey, 1, 0);
+            apiKeyPanel.Controls.Add(btnPasteKey, 1, 0);
+            apiKeyPanel.Controls.Add(chkShowMainApiKey, 2, 0);
             AddRow(form, "API Key", apiKeyPanel,
-                "仅按当前 Windows 账户 DPAPI 加密存本地，绝不写入 TOML；换电脑或系统账号需重填。", 8);
+                "仅按当前 Windows 账户 DPAPI 加密存本地，绝不写入 TOML；点「粘贴」会自动剔除多余空白与 Bearer 前缀。", 8);
 
             txtMainKeyEnv = MakeTextBox("DEEPSEEK_API_KEY");
             txtMainKeyEnv.TextChanged += delegate { OnMainModelFieldChanged(); };
@@ -192,12 +207,66 @@ namespace CodexCliProfileManager
             return page;
         }
 
-        // ---------- 可折叠开发者 JSON / TOML 面板（参考 CC-Switch） ----------
+        private void PasteCleanedBaseUrl()
+        {
+            try
+            {
+                if (!Clipboard.ContainsText()) return;
+                string cleaned = AppSettings.CleanBaseUrl(Clipboard.GetText());
+                if (cleaned.Length == 0) return;
+                txtBaseUrl.Text = cleaned;
+                lblStatus.Text = "已粘贴并清洗 API Base URL。";
+            }
+            catch (Exception ex)
+            {
+                lblStatus.Text = "读取剪贴板失败：" + ex.Message;
+            }
+        }
+
+        private void PasteCleanedApiKey()
+        {
+            try
+            {
+                if (!Clipboard.ContainsText()) return;
+                string cleaned = AppSettings.CleanApiKey(Clipboard.GetText());
+                if (cleaned.Length == 0) return;
+                txtMainApiKey.Text = cleaned;
+                lblStatus.Text = "已粘贴 API Key（已自动清理首尾空白与 Bearer 前缀）。";
+            }
+            catch (Exception ex)
+            {
+                lblStatus.Text = "读取剪贴板失败：" + ex.Message;
+            }
+        }
+
+        private void OpenModelSearchDialog()
+        {
+            if (cmbModel == null) return;
+            var models = new List<string>();
+            foreach (object item in cmbModel.Items)
+            {
+                if (item != null && !String.IsNullOrWhiteSpace(item.ToString()))
+                    models.Add(item.ToString());
+            }
+            if (models.Count == 0)
+            {
+                foreach (string builtIn in CodexModelCatalog.ListModelIds())
+                    models.Add(builtIn);
+            }
+
+            string picked = ModelSearchDialog.Show(this, models.ToArray(), cmbModel.Text, currentPalette);
+            if (!String.IsNullOrWhiteSpace(picked))
+            {
+                cmbModel.Text = picked;
+                lblStatus.Text = "已选择主模型：" + picked;
+            }
+        }
+
+        // ---------- 可折叠开发者 JSON / TOML 面板 ----------
 
         private void BuildDeveloperConfigPanel(TableLayoutPanel form, int startRow)
         {
-            btnToggleDevPanel = MakeButton("▸ 高级：开发者 JSON 配置与 TOML 预览", AccentSurface, Accent, 286);
-            btnToggleDevPanel.Height = 30;
+            btnToggleDevPanel = MakeThemedButton("▸ 高级：开发者 JSON 配置与 TOML 预览", ButtonRole.SoftAccent, 286, 30);
             btnToggleDevPanel.Margin = new Padding(2, 10, 2, 4);
             btnToggleDevPanel.Click += delegate
             {
@@ -214,10 +283,11 @@ namespace CodexCliProfileManager
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                BackColor = Canvas,
+                BackColor = currentPalette.Canvas,
                 Padding = new Padding(12, 10, 12, 12),
                 Margin = new Padding(2, 2, 2, 8),
-                Visible = false
+                Visible = false,
+                Tag = "canvas"
             };
 
             var stack = new TableLayoutPanel
@@ -226,28 +296,27 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 ColumnCount = 1,
                 RowCount = 2,
-                BackColor = Canvas,
+                BackColor = currentPalette.Canvas,
                 Margin = Padding.Empty,
-                Padding = Padding.Empty
+                Padding = Padding.Empty,
+                Tag = "canvas"
             };
             stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
-            // 顶部模式切换栏（JSON 配置 / TOML 预览）
             var modeBar = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
                 WrapContents = false,
                 Margin = new Padding(0, 0, 0, 8),
-                Padding = Padding.Empty
+                Padding = Padding.Empty,
+                BackColor = Color.Transparent
             };
-            btnDevTabJson = MakeButton("JSON 配置（双向编辑 + 自定义选项）", Accent, Color.White, 232);
-            btnDevTabJson.Height = 28;
+            btnDevTabJson = MakeThemedButton("JSON 配置（双向编辑 + 自定义选项）", ButtonRole.Primary, 232, 28);
             btnDevTabJson.Margin = new Padding(0, 0, 8, 0);
             btnDevTabJson.Click += delegate { SwitchDeveloperView(true); };
 
-            btnDevTabToml = MakeButton("Profile TOML（实时预览）", Color.White, Muted, 174);
-            btnDevTabToml.Height = 28;
+            btnDevTabToml = MakeThemedButton("Profile TOML（实时预览）", ButtonRole.SurfaceNeutral, 174, 28);
             btnDevTabToml.Margin = Padding.Empty;
             btnDevTabToml.Click += delegate { SwitchDeveloperView(false); };
 
@@ -255,13 +324,13 @@ namespace CodexCliProfileManager
             modeBar.Controls.Add(btnDevTabToml);
             stack.Controls.Add(modeBar, 0, 0);
 
-            // 视图容器（两个视图互斥显示）
             var viewHost = new Panel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                BackColor = Canvas,
-                Margin = Padding.Empty
+                BackColor = currentPalette.Canvas,
+                Margin = Padding.Empty,
+                Tag = "canvas"
             };
             devJsonView = BuildDeveloperJsonView();
             devTomlView = BuildDeveloperTomlView();
@@ -283,18 +352,19 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 ColumnCount = 1,
                 RowCount = 4,
-                BackColor = Canvas,
-                Margin = Padding.Empty
+                BackColor = currentPalette.Canvas,
+                Margin = Padding.Empty,
+                Tag = "canvas"
             };
             container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
             var hint = new Label
             {
-                Text = "实时映射主模型字段，也可通过 options 自定义下拉候选项（models / reasoning_levels / speed_tiers / model_capabilities）。支持增量修改；未包含 api_key 时保留当前密钥。",
+                Text = "实时映射主模型字段，也可通过 options 自定义下拉候选项（models / reasoning_levels / speed_tiers / model_capabilities）。支持增量修改与直接拖入 .json 文件。",
                 AutoSize = true,
-                ForeColor = Muted,
+                ForeColor = currentPalette.Muted,
                 Margin = new Padding(0, 0, 0, 6),
-                Tag = "adaptive-full"
+                Tag = "adaptive-full|muted"
             };
             container.Controls.Add(hint, 0, 0);
 
@@ -304,20 +374,18 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 WrapContents = true,
                 Margin = new Padding(0, 0, 0, 6),
-                Padding = Padding.Empty
+                Padding = Padding.Empty,
+                BackColor = Color.Transparent
             };
-            var btnApplyJson = MakeButton("应用到主模型", Accent, Color.White, 106);
-            btnApplyJson.Height = 28;
+            var btnApplyJson = MakeThemedButton("应用到主模型", ButtonRole.Primary, 106, 28);
             btnApplyJson.Margin = new Padding(0, 0, 6, 4);
             btnApplyJson.Click += delegate { ApplyDeveloperJsonToForm(); };
 
-            var btnFormatJson = MakeButton("格式化", AccentSurface, Accent, 70);
-            btnFormatJson.Height = 28;
+            var btnFormatJson = MakeThemedButton("格式化", ButtonRole.SoftAccent, 70, 28);
             btnFormatJson.Margin = new Padding(0, 0, 6, 4);
             btnFormatJson.Click += delegate { FormatDeveloperJson(); };
 
-            var btnRefreshJson = MakeButton("从表单刷新", Color.White, Ink, 88);
-            btnRefreshJson.Height = 28;
+            var btnRefreshJson = MakeThemedButton("从表单刷新", ButtonRole.SurfaceNeutral, 88, 28);
             btnRefreshJson.Margin = new Padding(0, 0, 6, 4);
             btnRefreshJson.Click += delegate
             {
@@ -326,23 +394,19 @@ namespace CodexCliProfileManager
                 SetJsonFeedback("已从当前表单重新生成 JSON。", false);
             };
 
-            var btnCopyJson = MakeButton("复制", Color.White, Ink, 56);
-            btnCopyJson.Height = 28;
+            var btnCopyJson = MakeThemedButton("复制", ButtonRole.SurfaceNeutral, 56, 28);
             btnCopyJson.Margin = new Padding(0, 0, 6, 4);
             btnCopyJson.Click += delegate { CopyCodeText(txtModelJson.CodeText, "已复制 JSON 配置到剪贴板。"); };
 
-            var btnImportJson = MakeButton("导入…", Color.White, Ink, 64);
-            btnImportJson.Height = 28;
+            var btnImportJson = MakeThemedButton("导入…", ButtonRole.SurfaceNeutral, 64, 28);
             btnImportJson.Margin = new Padding(0, 0, 6, 4);
             btnImportJson.Click += delegate { ImportDeveloperJsonFile(); };
 
-            var btnExportJson = MakeButton("导出…", Color.White, Ink, 64);
-            btnExportJson.Height = 28;
+            var btnExportJson = MakeThemedButton("导出…", ButtonRole.SurfaceNeutral, 64, 28);
             btnExportJson.Margin = new Padding(0, 0, 6, 4);
             btnExportJson.Click += delegate { ExportDeveloperJsonFile(); };
 
-            var btnResetOptions = MakeButton("重置选项", Color.White, WarningInk, 78);
-            btnResetOptions.Height = 28;
+            var btnResetOptions = MakeThemedButton("重置选项", ButtonRole.Warning, 78, 28);
             btnResetOptions.Margin = new Padding(0, 0, 10, 4);
             btnResetOptions.Click += delegate { ResetCustomDropdownOptions(); };
 
@@ -352,7 +416,8 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 Checked = false,
                 Margin = new Padding(2, 5, 0, 0),
-                ForeColor = Muted
+                ForeColor = currentPalette.Muted,
+                Tag = "muted"
             };
             chkJsonIncludeApiKey.CheckedChanged += delegate
             {
@@ -387,9 +452,9 @@ namespace CodexCliProfileManager
             {
                 Text = "提示：点击「应用到主模型」即可把改动同步回表单，自定义 options 会自动持久化保存。",
                 AutoSize = true,
-                ForeColor = Muted,
+                ForeColor = currentPalette.Muted,
                 Margin = Padding.Empty,
-                Tag = "adaptive-full"
+                Tag = "adaptive-full|custom-fore"
             };
             container.Controls.Add(lblJsonFeedback, 0, 3);
             return container;
@@ -403,8 +468,9 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 ColumnCount = 1,
                 RowCount = 3,
-                BackColor = Canvas,
-                Margin = Padding.Empty
+                BackColor = currentPalette.Canvas,
+                Margin = Padding.Empty,
+                Tag = "canvas"
             };
             container.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
@@ -412,9 +478,9 @@ namespace CodexCliProfileManager
             {
                 Text = "只读预览：实时展示当前配置保存后写入 <Profile>.config.toml 的内容（绝不包含明文 API Key）。",
                 AutoSize = true,
-                ForeColor = Muted,
+                ForeColor = currentPalette.Muted,
                 Margin = new Padding(0, 0, 0, 6),
-                Tag = "adaptive-full"
+                Tag = "adaptive-full|muted"
             };
             container.Controls.Add(hint, 0, 0);
 
@@ -424,15 +490,14 @@ namespace CodexCliProfileManager
                 AutoSize = true,
                 WrapContents = true,
                 Margin = new Padding(0, 0, 0, 6),
-                Padding = Padding.Empty
+                Padding = Padding.Empty,
+                BackColor = Color.Transparent
             };
-            var btnRefreshToml = MakeButton("刷新预览", Color.White, Ink, 82);
-            btnRefreshToml.Height = 28;
+            var btnRefreshToml = MakeThemedButton("刷新预览", ButtonRole.SurfaceNeutral, 82, 28);
             btnRefreshToml.Margin = new Padding(0, 0, 6, 4);
             btnRefreshToml.Click += delegate { RefreshTomlPreview(); };
 
-            var btnCopyToml = MakeButton("复制 TOML", AccentSurface, Accent, 88);
-            btnCopyToml.Height = 28;
+            var btnCopyToml = MakeThemedButton("复制 TOML", ButtonRole.SoftAccent, 88, 28);
             btnCopyToml.Margin = new Padding(0, 0, 6, 4);
             btnCopyToml.Click += delegate { CopyCodeText(txtTomlPreview.CodeText, "已复制 Profile TOML 到剪贴板。"); };
 
@@ -450,6 +515,7 @@ namespace CodexCliProfileManager
 
         private void SwitchDeveloperView(bool showJson)
         {
+            showingJsonDevTab = showJson;
             if (devJsonView == null || devTomlView == null) return;
             ScrollableControl scrollHost = FindScrollHost(devConfigPanel);
             Point savedScroll = scrollHost == null
@@ -460,7 +526,6 @@ namespace CodexCliProfileManager
             devConfigPanel.SuspendLayout();
             try
             {
-                // 先显示目标视图再隐藏旧视图，避免容器瞬时塌陷导致滚动条被截断上移。
                 if (showJson)
                 {
                     devJsonView.Visible = true;
@@ -472,12 +537,7 @@ namespace CodexCliProfileManager
                     devJsonView.Visible = false;
                 }
 
-                btnDevTabJson.BackColor = showJson ? Accent : Color.White;
-                btnDevTabJson.ForeColor = showJson ? Color.White : Muted;
-                btnDevTabJson.FlatAppearance.MouseOverBackColor = ControlPaint.Light(btnDevTabJson.BackColor, 0.20F);
-                btnDevTabToml.BackColor = showJson ? Color.White : Accent;
-                btnDevTabToml.ForeColor = showJson ? Muted : Color.White;
-                btnDevTabToml.FlatAppearance.MouseOverBackColor = ControlPaint.Light(btnDevTabToml.BackColor, 0.20F);
+                SyncDeveloperTabButtonColors();
 
                 if (showJson) SyncDeveloperPanelFromForm(!jsonEditorDirty);
                 else RefreshTomlPreview();
@@ -490,6 +550,23 @@ namespace CodexCliProfileManager
                     scrollHost.ResumeLayout(true);
                     scrollHost.AutoScrollPosition = savedScroll;
                 }
+            }
+        }
+
+        private void SyncDeveloperTabButtonColors()
+        {
+            if (btnDevTabJson == null || btnDevTabToml == null) return;
+            var jsonMeta = btnDevTabJson.Tag as ButtonRoleMeta;
+            var tomlMeta = btnDevTabToml.Tag as ButtonRoleMeta;
+            if (jsonMeta != null)
+            {
+                jsonMeta.Role = showingJsonDevTab ? ButtonRole.Primary : ButtonRole.SurfaceNeutral;
+                ApplyButtonTheme(btnDevTabJson, jsonMeta);
+            }
+            if (tomlMeta != null)
+            {
+                tomlMeta.Role = showingJsonDevTab ? ButtonRole.SurfaceNeutral : ButtonRole.Primary;
+                ApplyButtonTheme(btnDevTabToml, tomlMeta);
             }
         }
 
@@ -606,9 +683,9 @@ namespace CodexCliProfileManager
                 cmbProviderMode.SelectedIndex = settings.ProviderModeIndex;
             txtProviderId.Text = settings.ProviderId;
             txtProviderName.Text = settings.ProviderName;
-            txtBaseUrl.Text = settings.BaseUrl;
+            txtBaseUrl.Text = AppSettings.CleanBaseUrl(settings.BaseUrl);
             txtMainKeyEnv.Text = settings.MainKeyEnv;
-            txtMainApiKey.Text = settings.MainApiKey;
+            txtMainApiKey.Text = AppSettings.CleanApiKey(settings.MainApiKey);
             RefreshModelChoices();
             cmbModel.Text = settings.Model;
             RestoreModelOptions(settings.Reasoning, settings.ServiceTier);
@@ -645,19 +722,33 @@ namespace CodexCliProfileManager
                 dialog.Filter = "JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*";
                 dialog.CheckFileExists = true;
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try
+                ImportDeveloperJsonFromPath(dialog.FileName);
+            }
+        }
+
+        private void ImportDeveloperJsonFromPath(string filePath)
+        {
+            try
+            {
+                string content = File.ReadAllText(filePath, Encoding.UTF8);
+                if (navTabs != null && navTabs.SelectedTab != mainModelTabPage)
+                    navTabs.SelectedTab = mainModelTabPage;
+                if (devConfigPanel != null && !devConfigPanel.Visible)
                 {
-                    string content = File.ReadAllText(dialog.FileName, Encoding.UTF8);
-                    syncingDeveloperPanel = true;
-                    try { txtModelJson.CodeText = content; }
-                    finally { syncingDeveloperPanel = false; }
-                    jsonEditorDirty = true;
-                    ApplyDeveloperJsonToForm();
+                    devConfigPanel.Visible = true;
+                    btnToggleDevPanel.Text = "▾ 收起开发者 JSON 配置与 TOML 预览";
                 }
-                catch (Exception ex)
-                {
-                    SetJsonFeedback("导入失败：" + ex.Message, true);
-                }
+                SwitchDeveloperView(true);
+                syncingDeveloperPanel = true;
+                try { txtModelJson.CodeText = content; }
+                finally { syncingDeveloperPanel = false; }
+                jsonEditorDirty = true;
+                ApplyDeveloperJsonToForm();
+            }
+            catch (Exception ex)
+            {
+                SetJsonFeedback("导入失败：" + ex.Message, true);
+                lblStatus.Text = "导入 JSON 失败：" + ex.Message;
             }
         }
 
@@ -676,7 +767,7 @@ namespace CodexCliProfileManager
                         ? txtModelJson.CodeText
                         : MainModelJson.Export(CaptureSettings(), CodexModelCatalog.GetCustomOptions(),
                             chkJsonIncludeApiKey != null && chkJsonIncludeApiKey.Checked);
-                    AtomicFile.WriteAllText(dialog.FileName, content);
+                    AtomicFile.WriteAllText(dialog.FileName, content, false);
                     SetJsonFeedback("已导出 JSON：" + dialog.FileName, false);
                     lblStatus.Text = "已导出主模型 JSON：" + dialog.FileName;
                 }
@@ -726,9 +817,16 @@ namespace CodexCliProfileManager
 
         private void SetJsonFeedback(string message, bool isError)
         {
+            devJsonFeedbackIsError = isError;
             if (lblJsonFeedback == null) return;
-            lblJsonFeedback.ForeColor = isError ? WarningInk : Accent;
             lblJsonFeedback.Text = message;
+            SyncJsonFeedbackColor();
+        }
+
+        private void SyncJsonFeedbackColor()
+        {
+            if (lblJsonFeedback == null) return;
+            lblJsonFeedback.ForeColor = devJsonFeedbackIsError ? currentPalette.WarningInk : currentPalette.Accent;
         }
 
         private void UpdateProviderModeHints()
@@ -741,8 +839,7 @@ namespace CodexCliProfileManager
                 {
                     lblProviderModeHint.Text =
                         "兼容仅支持 /v1/chat/completions 的第三方服务（如 DeepSeek、通义、Kimi、GLM、OpenRouter 等）。" +
-                        "启动 CLI 时自动托管独立本地桥接进程实时转译为 Responses 协议（关掉配置器不影响对话，CLI 退出自动回收）。" +
-                        "代价：不支持 WebSocket 与 Responses 专属内置工具（如 web_search）。";
+                        "启动 CLI 时自动托管带一次性会话令牌鉴权的本地桥接进程实时转译 Responses 协议（CLI 退出后自动回收）。";
                 }
                 else if (mode == AppSettings.ModeOpenAiBuiltIn)
                 {
@@ -758,7 +855,7 @@ namespace CodexCliProfileManager
             if (lblBaseUrlHint != null)
             {
                 lblBaseUrlHint.Text = mode == AppSettings.ModeCustomChatCompletions
-                    ? "填服务商的根地址或 /v1 地址（如 https://api.deepseek.com、https://openrouter.ai/api/v1），也可直接填到 /chat/completions。"
+                    ? "填服务商根地址、子路径网关（如 https://openrouter.ai/api）或 /v1 地址，也可直接填到 /chat/completions。"
                     : "需兼容 OpenAI Responses API；填服务商给出的根地址或以 /v1 结尾的地址。";
             }
         }
@@ -886,46 +983,72 @@ namespace CodexCliProfileManager
 
         private Control BuildPermissionsPanel()
         {
-            var panel = new TableLayoutPanel
+            permissionsPanel = new TableLayoutPanel
             {
-                Dock = DockStyle.Top, Height = 74, ColumnCount = 2, RowCount = 2,
-                Margin = Padding.Empty, Padding = new Padding(14, 7, 14, 7)
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 2,
+                Margin = Padding.Empty,
+                Padding = new Padding(14, 8, 14, 8),
+                Tag = "keep-color"
             };
-            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 146F));
-            panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30F));
-            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            var heading = new Label
+            permissionsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            permissionsPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            permissionsPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            permissionsPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            permissionsHeadingLabel = new Label
             {
-                Text = "启动权限", Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-                TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill
+                Text = "启动权限",
+                AutoSize = true,
+                MinimumSize = new Size(134, 0),
+                Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(0, 3, 12, 0),
+                Tag = "keep-color"
             };
             cmbLaunchPermissions = new NoWheelComboBox
             {
-                AccessibleName = "启动权限", DropDownStyle = ComboBoxStyle.DropDownList,
-                Width = 226, Anchor = AnchorStyles.Left
+                AccessibleName = "启动权限",
+                DropDownStyle = ComboBoxStyle.DropDownList,
+                Width = 236,
+                Anchor = AnchorStyles.Left
             };
             cmbLaunchPermissions.Items.AddRange(CodexPermissions.Options);
-            var description = new Label
+            permissionsDescriptionLabel = new Label
             {
-                Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft,
-                AutoEllipsis = true, Margin = new Padding(3, 0, 0, 0)
+                AutoSize = true,
+                Margin = new Padding(3, 4, 0, 0),
+                Tag = "adaptive-field|keep-color"
             };
             cmbLaunchPermissions.SelectedIndexChanged += delegate
             {
-                CodexPermissions permissions = SelectedLaunchPermissions();
-                bool fullAccess = permissions == CodexPermissions.FullAccess;
-                panel.BackColor = fullAccess ? WarningSurface : AccentSurface;
-                heading.ForeColor = fullAccess ? WarningInk : Accent;
-                description.ForeColor = fullAccess ? WarningInk : Ink;
-                description.Text = permissions.Description;
+                SyncPermissionsPanelColors();
                 OnMainModelFieldChanged();
             };
             cmbLaunchPermissions.SelectedItem = CodexPermissions.Inherit;
-            panel.Controls.Add(heading, 0, 0);
-            panel.Controls.Add(cmbLaunchPermissions, 1, 0);
-            panel.Controls.Add(description, 1, 1);
-            return panel;
+            permissionsPanel.Controls.Add(permissionsHeadingLabel, 0, 0);
+            permissionsPanel.Controls.Add(cmbLaunchPermissions, 1, 0);
+            permissionsPanel.Controls.Add(permissionsDescriptionLabel, 1, 1);
+            return permissionsPanel;
+        }
+
+        private void SyncPermissionsPanelColors()
+        {
+            if (permissionsPanel == null || cmbLaunchPermissions == null) return;
+            CodexPermissions permissions = SelectedLaunchPermissions();
+            bool fullAccess = permissions == CodexPermissions.FullAccess;
+            permissionsPanel.BackColor = fullAccess ? currentPalette.WarningSurface : currentPalette.AccentSurface;
+            if (permissionsHeadingLabel != null)
+                permissionsHeadingLabel.ForeColor = fullAccess ? currentPalette.WarningInk : currentPalette.Accent;
+            if (permissionsDescriptionLabel != null)
+            {
+                permissionsDescriptionLabel.ForeColor = fullAccess ? currentPalette.WarningInk : currentPalette.Ink;
+                permissionsDescriptionLabel.Text = permissions.Description;
+            }
+            cmbLaunchPermissions.BackColor = currentPalette.InputBack;
+            cmbLaunchPermissions.ForeColor = currentPalette.Ink;
         }
 
         private CodexPermissions SelectedLaunchPermissions()
@@ -946,7 +1069,7 @@ namespace CodexCliProfileManager
             txtProviderId.Text = preset.ProviderId;
             txtProviderName.Text = preset.DisplayName;
             cmbModel.Text = preset.Model;
-            txtBaseUrl.Text = preset.BaseUrl;
+            txtBaseUrl.Text = AppSettings.CleanBaseUrl(preset.BaseUrl);
             txtMainKeyEnv.Text = preset.KeyEnvironmentName;
             txtMainApiKey.Text = "";
             chkShowMainApiKey.Checked = false;
@@ -954,7 +1077,7 @@ namespace CodexCliProfileManager
             {
                 try
                 {
-                    txtMainApiKey.Text = Crypto.UnprotectSecret(preset.ProtectedApiKey);
+                    txtMainApiKey.Text = AppSettings.CleanApiKey(Crypto.UnprotectSecret(preset.ProtectedApiKey));
                 }
                 catch (Exception ex)
                 {
@@ -978,6 +1101,9 @@ namespace CodexCliProfileManager
             {
                 if (!IsCustomProviderSelected())
                     throw new InvalidOperationException("OpenAI 内置提供商不需要保存到第三方 API 候选库。");
+
+                txtBaseUrl.Text = AppSettings.CleanBaseUrl(txtBaseUrl.Text);
+                txtMainApiKey.Text = AppSettings.CleanApiKey(txtMainApiKey.Text);
                 ValidateProviderFields();
                 Require(cmbModel.Text, "主模型 ID");
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.6.0)'
+        description: 'Release tag name (e.g. v2.0.0)'
         required: true
         type: string
 
@@ -51,20 +51,30 @@ jobs:
       - name: Run the SDK-built tests
         run: .\tests\bin\Release\net48\CodexCliProfileManager.Tests.exe
 
-      - name: Package release archive and checksum
+      - name: Package release archive and checksums
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = '${{ steps.meta.outputs.tag }}'
           $outDir = Join-Path (Get-Location) 'bin\release-assets'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $exeName = 'CodexCliProfileManager.exe'
+          $exeOutPath = Join-Path $outDir $exeName
+          Copy-Item -LiteralPath ".\$exeName" -Destination $exeOutPath -Force
+          $exeHash = (Get-FileHash -LiteralPath $exeOutPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
           $zipName = "Codex-Cli-Profiles-$tag-windows.zip"
           $zipPath = Join-Path $outDir $zipName
-          $shaPath = "$zipPath.sha256"
+          $legacyShaPath = "$zipPath.sha256"
+          $shaSumsPath = Join-Path $outDir 'SHA256SUMS.txt'
+
           if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
           Compress-Archive -Path '.\CodexCliProfileManager.exe', '.\README.md', '.\LICENSE' -DestinationPath $zipPath -CompressionLevel Optimal
-          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zipName" | Out-File -FilePath $shaPath -Encoding ASCII -NoNewline
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          "$zipHash  $zipName" | Out-File -FilePath $legacyShaPath -Encoding ASCII -NoNewline
+          "$exeHash  $exeName`n$zipHash  $zipName`n" | Out-File -FilePath $shaSumsPath -Encoding ASCII -NoNewline
 
       - name: Publish GitHub Release
         shell: powershell
@@ -72,26 +82,36 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = '${{ steps.meta.outputs.tag }}'
-          $zipPath = "bin\release-assets\Codex-Cli-Profiles-$tag-windows.zip"
-          $shaPath = "$zipPath.sha256"
+          $outDir = 'bin\release-assets'
+          $exePath = "$outDir\CodexCliProfileManager.exe"
+          $zipPath = "$outDir\Codex-Cli-Profiles-$tag-windows.zip"
+          $legacyShaPath = "$zipPath.sha256"
+          $shaSumsPath = "$outDir\SHA256SUMS.txt"
           $notesPath = "docs\releases\$tag.md"
           $hasNotes = Test-Path -LiteralPath $notesPath
+
           $ErrorActionPreference = 'Continue'
-          gh release view $tag 2>&1 | Out-Null
-          $releaseExists = ($LASTEXITCODE -eq 0)
+          $existingJson = gh release view $tag --json author,assets,body 2>$null
+          $releaseExists = ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($existingJson))
           $ErrorActionPreference = 'Stop'
+
           if ($releaseExists) {
-            gh release upload $tag $zipPath $shaPath --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
-            if ($hasNotes) {
-              gh release edit $tag --title "Codex CLI Profiles $tag" --notes-file $notesPath
-              if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with exit code $LASTEXITCODE" }
+            $parsed = $existingJson | ConvertFrom-Json
+            # 若已由维护者本人账号创建并上传了完整校验资产，保持本人上传者签名不被机器人覆盖
+            $hasAllAssets = (($parsed.assets | Measure-Object).Count -ge 3)
+            if (-not $hasAllAssets) {
+              gh release upload $tag $exePath $zipPath $legacyShaPath $shaSumsPath --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with exit code $LASTEXITCODE" }
             }
           } else {
             if ($hasNotes) {
-              gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --notes-file $notesPath
+              $renderedNotes = Join-Path $outDir "RENDERED-NOTES-$tag.md"
+              $shaContent = (Get-Content -LiteralPath $shaSumsPath -Raw -Encoding UTF8).Trim()
+              $notesContent = (Get-Content -LiteralPath $notesPath -Raw -Encoding UTF8).Replace('__SHA256SUMS__', $shaContent)
+              [System.IO.File]::WriteAllText($renderedNotes, $notesContent, [System.Text.UTF8Encoding]::new($false))
+              gh release create $tag $exePath $zipPath $legacyShaPath $shaSumsPath --title "Codex CLI Profiles $tag" --notes-file $renderedNotes
             } else {
-              gh release create $tag $zipPath $shaPath --title "Codex CLI Profiles $tag" --generate-notes
+              gh release create $tag $exePath $zipPath $legacyShaPath $shaSumsPath --title "Codex CLI Profiles $tag" --generate-notes
             }
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
           }

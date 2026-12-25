@@ -31,10 +31,34 @@ namespace CodexCliProfileManager
             @"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$",
             RegexOptions.Compiled);
 
+        private sealed class CachedSessionEntry
+        {
+            public DateTime LastWriteUtc;
+            public long FileLength;
+            public SessionSummary Summary;
+            public string Originator;
+        }
+
+        private static readonly object CacheLock = new object();
+        private static readonly Dictionary<string, CachedSessionEntry> SessionMetaCache =
+            new Dictionary<string, CachedSessionEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static SessionSummary CloneSummary(SessionSummary src, string overrideName)
+        {
+            return new SessionSummary
+            {
+                Id = src.Id,
+                Name = overrideName ?? "",
+                TimestampUtc = src.TimestampUtc,
+                Cwd = src.Cwd,
+                Provider = src.Provider,
+                FilePath = src.FilePath
+            };
+        }
+
         /// <summary>
-        /// 列出 home 下的会话，按时间倒序。filterCliOnly 为 true 时仅保留
-        /// originator == codex-tui 的会话（共享模式下排除桌面端会话）。
-        /// 首行无法解析的文件被跳过。
+        /// 列出 home 下的会话，按时间倒序。利用 (FilePath, LastWriteTimeUtc, Length) 内存增量缓存，
+        /// 避免上千条会话文件在切换标签页时重复打开磁盘文件造成 UI 卡顿。
         /// </summary>
         public static List<SessionSummary> ListSessions(string home, bool filterCliOnly)
         {
@@ -44,27 +68,66 @@ namespace CodexCliProfileManager
             if (!Directory.Exists(sessionsDir)) return result;
 
             Dictionary<string, string> names = ReadIndexNames(home);
-            string[] files;
+            FileInfo[] fileInfos;
             try
             {
-                files = Directory.GetFiles(sessionsDir, "*.jsonl", SearchOption.AllDirectories);
+                var dirInfo = new DirectoryInfo(sessionsDir);
+                fileInfos = dirInfo.GetFiles("*.jsonl", SearchOption.AllDirectories);
             }
             catch
             {
                 return result;
             }
 
-            foreach (string file in files)
+            foreach (FileInfo fi in fileInfos)
             {
-                SessionSummary summary;
-                string originator;
-                if (!TryReadSession(file, out summary, out originator)) continue;
+                string fullPath = fi.FullName;
+                DateTime lastWrite = fi.LastWriteTimeUtc;
+                long length = fi.Length;
+
+                SessionSummary baseSummary = null;
+                string originator = null;
+                bool hit = false;
+
+                lock (CacheLock)
+                {
+                    CachedSessionEntry cached;
+                    if (SessionMetaCache.TryGetValue(fullPath, out cached) &&
+                        cached.LastWriteUtc == lastWrite && cached.FileLength == length)
+                    {
+                        baseSummary = cached.Summary;
+                        originator = cached.Originator;
+                        hit = true;
+                    }
+                }
+
+                if (!hit)
+                {
+                    if (!TryReadSession(fullPath, out baseSummary, out originator))
+                        baseSummary = null;
+
+                    lock (CacheLock)
+                    {
+                        // 防止极端长期运行无限膨胀，超过 8000 条时温和重置缓存
+                        if (SessionMetaCache.Count > 8000) SessionMetaCache.Clear();
+                        SessionMetaCache[fullPath] = new CachedSessionEntry
+                        {
+                            LastWriteUtc = lastWrite,
+                            FileLength = length,
+                            Summary = baseSummary,
+                            Originator = originator
+                        };
+                    }
+                }
+
+                if (baseSummary == null) continue;
                 if (filterCliOnly &&
                     !String.Equals(originator, CliOriginator, StringComparison.Ordinal))
                     continue;
+
                 string name;
-                if (names.TryGetValue(summary.Id, out name)) summary.Name = name;
-                result.Add(summary);
+                names.TryGetValue(baseSummary.Id, out name);
+                result.Add(CloneSummary(baseSummary, name));
             }
 
             result.Sort(delegate(SessionSummary left, SessionSummary right)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
@@ -28,12 +29,12 @@ namespace CodexCliProfileManager
             if (values.TryGetValue("providerId", out value)) settings.ProviderId = value;
             if (values.TryGetValue("providerName", out value)) settings.ProviderName = value;
             if (values.TryGetValue("model", out value)) settings.Model = value;
-            if (values.TryGetValue("baseUrl", out value)) settings.BaseUrl = value;
+            if (values.TryGetValue("baseUrl", out value)) settings.BaseUrl = AppSettings.CleanBaseUrl(value);
             if (values.TryGetValue("mainKeyEnv", out value)) settings.MainKeyEnv = value;
             if (values.TryGetValue("mainApiKeyProtected", out value) &&
                 !String.IsNullOrWhiteSpace(value))
             {
-                try { settings.MainApiKey = Crypto.UnprotectSecret(value); }
+                try { settings.MainApiKey = AppSettings.CleanApiKey(Crypto.UnprotectSecret(value)); }
                 catch { settings.MainApiKey = ""; }
                 settings.MainApiKeyProtected = value;
             }
@@ -58,6 +59,8 @@ namespace CodexCliProfileManager
                 if (Boolean.TryParse(value, out parsed)) settings.UnixShellEnabled = parsed;
             }
             if (values.TryGetValue("bashPath", out value)) settings.BashPath = value;
+            if (values.TryGetValue("terminalHost", out value))
+                settings.TerminalHost = AppSettings.NormalizeTerminalHost(value);
             if (values.TryGetValue("sessionIsolation", out value))
             {
                 bool parsed;
@@ -69,21 +72,44 @@ namespace CodexCliProfileManager
                 settings.SelectedProviderId = value;
             if (values.TryGetValue("selectedModel", out value)) settings.SelectedModel = value;
 
+            if (values.TryGetValue("themeMode", out value))
+                settings.ThemeMode = WinTheme.ParseThemeMode(value);
+            if (values.TryGetValue("windowWidth", out value))
+            {
+                int w;
+                if (Int32.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out w) && w >= 600 && w <= 6000)
+                    settings.WindowWidth = w;
+            }
+            if (values.TryGetValue("windowHeight", out value))
+            {
+                int h;
+                if (Int32.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out h) && h >= 450 && h <= 4000)
+                    settings.WindowHeight = h;
+            }
+            if (values.TryGetValue("devPanelExpanded", out value))
+            {
+                bool expanded;
+                if (Boolean.TryParse(value, out expanded)) settings.DevPanelExpanded = expanded;
+            }
+            if (values.TryGetValue("skippedUpdateVersion", out value))
+                settings.SkippedUpdateVersion = (value ?? "").Trim();
+
             return settings;
         }
 
         public static void Save(string path, AppSettings settings)
         {
+            string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
             var values = new Dictionary<string, string>();
             values["profile"] = settings.Profile;
-            values["providerMode"] = settings.ProviderModeIndex.ToString();
+            values["providerMode"] = settings.ProviderModeIndex.ToString(CultureInfo.InvariantCulture);
             values["providerId"] = settings.ProviderId;
             values["providerName"] = settings.ProviderName;
             values["model"] = settings.Model;
-            values["baseUrl"] = settings.BaseUrl;
+            values["baseUrl"] = AppSettings.CleanBaseUrl(settings.BaseUrl);
             values["mainKeyEnv"] = settings.MainKeyEnv;
-            values["mainApiKeyProtected"] = String.IsNullOrEmpty(settings.MainApiKey)
-                ? "" : Crypto.ProtectSecret(settings.MainApiKey);
+            values["mainApiKeyProtected"] = String.IsNullOrEmpty(cleanedKey)
+                ? "" : Crypto.ProtectSecret(cleanedKey);
             values["selectedProviderId"] = settings.SelectedProviderId ?? "";
             values["selectedModel"] = settings.SelectedModel ?? "";
             values["reasoning"] = settings.Reasoning;
@@ -92,12 +118,19 @@ namespace CodexCliProfileManager
             values["workDir"] = settings.WorkDir;
             values["codexPath"] = settings.CodexPath;
             values["launchArgs"] = settings.LaunchArgs;
-            values["launchPermissions"] = settings.LaunchPermissions.Id;
+            values["launchPermissions"] = settings.LaunchPermissions == null
+                ? CodexPermissions.Inherit.Id : settings.LaunchPermissions.Id;
             values["noAltScreen"] = settings.NoAltScreen.ToString();
             values["unixShell"] = settings.UnixShellEnabled.ToString();
             values["bashPath"] = settings.BashPath ?? "";
+            values["terminalHost"] = AppSettings.NormalizeTerminalHost(settings.TerminalHost);
             values["sessionIsolation"] = settings.SessionIsolationEnabled.ToString();
             values["isolationHome"] = settings.SessionIsolationHome ?? "";
+            values["themeMode"] = WinTheme.ThemeModeToKey(settings.ThemeMode);
+            values["windowWidth"] = settings.WindowWidth.ToString(CultureInfo.InvariantCulture);
+            values["windowHeight"] = settings.WindowHeight.ToString(CultureInfo.InvariantCulture);
+            values["devPanelExpanded"] = settings.DevPanelExpanded.ToString();
+            values["skippedUpdateVersion"] = settings.SkippedUpdateVersion ?? "";
 
             var sb = new StringBuilder();
             foreach (var pair in values)
@@ -105,7 +138,7 @@ namespace CodexCliProfileManager
                 string encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes(pair.Value ?? ""));
                 sb.AppendLine(pair.Key + "=" + encoded);
             }
-            AtomicFile.WriteAllText(path, sb.ToString());
+            AtomicFile.WriteAllText(path, sb.ToString(), false);
         }
 
         private static Dictionary<string, string> ReadFile(string path)

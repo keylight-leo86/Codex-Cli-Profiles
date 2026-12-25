@@ -30,25 +30,22 @@ namespace CodexCliProfileManager
         public static List<string> FetchModelIds(string baseUrl, string apiKey, int timeoutMs,
             CancellationToken cancellationToken, Action<string> reportProgress)
         {
-            if (String.IsNullOrWhiteSpace(baseUrl))
+            string cleanedUrl = AppSettings.CleanBaseUrl(baseUrl);
+            string cleanedKey = AppSettings.CleanApiKey(apiKey);
+            if (String.IsNullOrWhiteSpace(cleanedUrl))
                 throw new InvalidOperationException("API Base URL 为空。");
-            if (String.IsNullOrWhiteSpace(apiKey))
+            if (String.IsNullOrWhiteSpace(cleanedKey))
                 throw new InvalidOperationException("没有可用的 API Key。");
             Uri parsed;
-            if (!Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out parsed) ||
+            if (!Uri.TryCreate(cleanedUrl, UriKind.Absolute, out parsed) ||
                 (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps))
                 throw new InvalidOperationException("API Base URL 必须是有效的 http/https 地址。");
 
-            string trimmed = baseUrl.Trim().TrimEnd('/');
-            if (trimmed.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
-                trimmed = trimmed.Substring(0, trimmed.Length - "/chat/completions".Length).TrimEnd('/');
-            var candidates = new List<string> { trimmed + "/models" };
-            if (!trimmed.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
-                candidates.Add(trimmed + "/v1/models");
+            string[] candidates = ChatCompletionsBridge.BuildModelsCandidates(cleanedUrl);
 
             EnsureTls();
             Exception lastError = null;
-            for (int i = 0; i < candidates.Count; i++)
+            for (int i = 0; i < candidates.Length; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string candidate = candidates[i];
@@ -61,7 +58,7 @@ namespace CodexCliProfileManager
                 }
                 try
                 {
-                    List<string> models = RequestModelIds(candidate, apiKey, timeoutMs, cancellationToken);
+                    List<string> models = RequestModelIds(candidate, cleanedKey, timeoutMs, cancellationToken);
                     if (models.Count > 0) return models;
                     lastError = new InvalidOperationException(
                         "端点 " + candidate + " 返回的模型列表为空。");
@@ -101,6 +98,7 @@ namespace CodexCliProfileManager
             request.Method = "GET";
             request.Timeout = timeoutMs;
             request.ReadWriteTimeout = timeoutMs;
+            request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             request.UserAgent = "CodexCliProfileManager/" + AppVersion.Semantic;
             request.Headers.Add("Authorization", "Bearer " + apiKey);
 
@@ -182,6 +180,9 @@ namespace CodexCliProfileManager
             try
             {
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 32)
+                    ServicePointManager.DefaultConnectionLimit = 32;
+                ServicePointManager.Expect100Continue = false;
             }
             catch
             {

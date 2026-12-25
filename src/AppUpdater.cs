@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Net;
@@ -18,7 +20,14 @@ namespace CodexCliProfileManager
         Other,
         Timeout,
         RateLimited,
-        NetworkError
+        NetworkError,
+        VerificationFailed
+    }
+
+    internal enum UpdateAssetKind
+    {
+        ZipArchive,
+        Executable
     }
 
     internal sealed class UpdateNetworkException : Exception
@@ -32,15 +41,29 @@ namespace CodexCliProfileManager
         }
     }
 
+    internal sealed class UpdateDownloadProgress
+    {
+        public string Stage = "";
+        public long ReceivedBytes;
+        public long TotalBytes;
+        public double SpeedMegabytesPerSec;
+    }
+
     internal sealed class ReleaseInfo
     {
         public string TagName = "";
         public Version Version;
         public string ReleaseNotes = "";
+        public string PublishedDate = "";
         public string HtmlUrl = AppUpdater.ReleasesPageUrl;
         public string AssetName = "";
         public string AssetDownloadUrl = "";
+        public long AssetSize;
+        public UpdateAssetKind AssetKind = UpdateAssetKind.ZipArchive;
+        public string AssetDigestSha256 = "";
         public string ChecksumDownloadUrl = "";
+        public string FallbackChecksumDownloadUrl = "";
+        public Uri EffectiveProxyUri;
 
         public string DisplayTag
         {
@@ -60,14 +83,22 @@ namespace CodexCliProfileManager
     }
 
     /// <summary>
-    /// 基于 GitHub Releases 的零依赖检查更新与无黑框原地自更新：
-    /// 流式下载（可取消） -> 可选 SHA256 校验 -> 解压 -> NTFS 原地重命名替换（失败回滚）-> 重启清理。
+    /// 基于 GitHub Releases 的零依赖双通道防超时检查更新与强制校验自替换：
+    /// 1) 网页 /releases/latest 302 Location 零配额版本预检（已是最新时不消耗 api.github.com 配额）
+    /// 2) REST API 403/429 限流时自动回退固定发布资产直连校验通道
+    /// 3) Windows ProxyEnable=0 未开全局代理导致直连超时时，自动回退注册表已登记的本机代理端口
+    /// 4) 单块空闲超时保护 + 64 MB 流式提取上限 + 强制 SHA-256 完整性校验 -> NTFS 原地重命名替换 -> 自动重启
     /// </summary>
     internal static class AppUpdater
     {
         public const string ReleasesPageUrl = "https://github.com/keylight-leo86/Codex-Cli-Profiles/releases";
+        public const string LatestReleaseWebUrl = "https://github.com/keylight-leo86/Codex-Cli-Profiles/releases/latest";
         public const string LatestReleaseApiUrl = "https://api.github.com/repos/keylight-leo86/Codex-Cli-Profiles/releases/latest";
+        public const string DirectDownloadBaseUrl = "https://github.com/keylight-leo86/Codex-Cli-Profiles/releases/download";
         public const string ExecutableFileName = "CodexCliProfileManager.exe";
+        public const string ChecksumsAssetName = "SHA256SUMS.txt";
+        public const long MaxExtractedExecutableBytes = 64L * 1024L * 1024L;
+        public const int ChunkIdleTimeoutMs = 20000;
 
         private static readonly Regex Sha256Regex = new Regex("([0-9a-fA-F]{64})", RegexOptions.Compiled);
         private static bool tlsConfigured;
@@ -75,15 +106,199 @@ namespace CodexCliProfileManager
         public static UpdateCheckResult CheckForUpdate(int timeoutMs, CancellationToken cancellationToken)
         {
             Version current = GetCurrentVersion();
-            string json = DownloadString(LatestReleaseApiUrl, timeoutMs, true, cancellationToken);
-            ReleaseInfo latest = ParseLatestReleaseJson(json);
-            if (latest == null || latest.Version == null)
-                throw new InvalidOperationException("GitHub Releases 未返回有效的版本信息。");
-            return new UpdateCheckResult
+            List<Uri> channels = BuildProxyChannels();
+            Exception lastError = null;
+
+            for (int i = 0; i < channels.Count; i++)
             {
-                CurrentVersion = current,
-                LatestRelease = latest,
-                HasUpdate = IsNewerVersion(latest.Version, current)
+                cancellationToken.ThrowIfCancellationRequested();
+                Uri proxyUri = channels[i];
+                bool hasNextChannel = i < channels.Count - 1;
+                int channelTimeout = (proxyUri == null && hasNextChannel)
+                    ? Math.Min(timeoutMs, 2600)
+                    : timeoutMs;
+
+                try
+                {
+                    UpdateCheckResult result = CheckOnChannel(current, proxyUri, channelTimeout, cancellationToken);
+                    if (result != null && result.LatestRelease != null)
+                        result.LatestRelease.EffectiveProxyUri = proxyUri;
+                    return result;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                    var netEx = ex as UpdateNetworkException;
+                    if (!hasNextChannel) break;
+                    // 若直连明确返回 404（尚无 Release），无需换代理重试；超时/网络错误/限流则继续尝试本机代理通道。
+                    if (netEx != null && netEx.Kind == UpdateErrorKind.Other)
+                        break;
+                }
+            }
+
+            if (lastError != null) throw lastError;
+            throw new UpdateNetworkException(UpdateErrorKind.NetworkError, "无法连接到 GitHub 检查更新。");
+        }
+
+        private static List<Uri> BuildProxyChannels()
+        {
+            var channels = new List<Uri>();
+            channels.Add(null); // 默认通道（遵循系统默认代理或直连）
+
+            bool systemProxyEnabled;
+            Uri localProxy = WinTheme.DetectConfiguredWindowsProxy(out systemProxyEnabled);
+            if (!systemProxyEnabled && localProxy != null)
+            {
+                channels.Add(localProxy);
+            }
+            return channels;
+        }
+
+        private static UpdateCheckResult CheckOnChannel(Version current, Uri proxyUri, int timeoutMs,
+            CancellationToken cancellationToken)
+        {
+            // 第一步：网页端 /releases/latest 302 Location 零配额快速探测
+            string webTag = TryProbeLatestTagViaWebRedirect(proxyUri, timeoutMs, cancellationToken);
+            Version webVersion = null;
+            if (!String.IsNullOrEmpty(webTag) && TryParseReleaseVersion(webTag, out webVersion))
+            {
+                if (!IsNewerVersion(webVersion, current))
+                {
+                    // 已是最新版本：全程不请求 api.github.com，零消耗匿名 API 配额！
+                    return new UpdateCheckResult
+                    {
+                        CurrentVersion = current,
+                        LatestRelease = new ReleaseInfo
+                        {
+                            TagName = webTag,
+                            Version = webVersion,
+                            HtmlUrl = ReleasesPageUrl + "/tag/" + webTag,
+                            EffectiveProxyUri = proxyUri
+                        },
+                        HasUpdate = false
+                    };
+                }
+            }
+
+            // 第二步：仅在发现新版本（或网页 302 未拿到 tag）时请求 REST API 获取完整说明与资产摘要
+            try
+            {
+                string json = DownloadString(LatestReleaseApiUrl, timeoutMs, true, proxyUri, cancellationToken);
+                ReleaseInfo latest = ParseLatestReleaseJson(json);
+                if (latest == null || latest.Version == null)
+                    throw new InvalidOperationException("GitHub Releases 未返回有效的版本信息。");
+                latest.EffectiveProxyUri = proxyUri;
+                return new UpdateCheckResult
+                {
+                    CurrentVersion = current,
+                    LatestRelease = latest,
+                    HasUpdate = IsNewerVersion(latest.Version, current)
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                // 若 API 遭遇 403/429 匿名限流（或短暂不可用），但第一步网页 302 已明确探测到更新 tag，直接启用固定资产直连兜底！
+                if (!String.IsNullOrEmpty(webTag) && webVersion != null && IsNewerVersion(webVersion, current))
+                {
+                    ReleaseInfo fallback = BuildFallbackReleaseFromTag(webTag, webVersion, proxyUri);
+                    return new UpdateCheckResult
+                    {
+                        CurrentVersion = current,
+                        LatestRelease = fallback,
+                        HasUpdate = true
+                    };
+                }
+                throw ex;
+            }
+        }
+
+        internal static string TryProbeLatestTagViaWebRedirect(Uri proxyUri, int timeoutMs,
+            CancellationToken cancellationToken)
+        {
+            EnsureTls();
+            var request = CreateRequest(LatestReleaseWebUrl, timeoutMs, false, proxyUri);
+            request.AllowAutoRedirect = false;
+            using (cancellationToken.Register(delegate
+            {
+                try { request.Abort(); }
+                catch { }
+            }))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    {
+                        int code = (int)response.StatusCode;
+                        if (code >= 300 && code < 400)
+                        {
+                            string loc = response.Headers["Location"];
+                            return ExtractTagFromRedirectLocation(loc);
+                        }
+                        return null;
+                    }
+                }
+                catch (WebException ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
+                    var resp = ex.Response as HttpWebResponse;
+                    if (resp != null && (int)resp.StatusCode >= 300 && (int)resp.StatusCode < 400)
+                    {
+                        string loc = resp.Headers["Location"];
+                        return ExtractTagFromRedirectLocation(loc);
+                    }
+                    // 若在直连通道超时/无法连接，向上抛出以便外层立即切换本机代理通道！
+                    if (ex.Status == WebExceptionStatus.Timeout ||
+                        ex.Status == WebExceptionStatus.ConnectFailure ||
+                        ex.Status == WebExceptionStatus.NameResolutionFailure ||
+                        ex.Status == WebExceptionStatus.SecureChannelFailure)
+                    {
+                        throw TranslateWebException(ex);
+                    }
+                    return null;
+                }
+            }
+        }
+
+        internal static string ExtractTagFromRedirectLocation(string location)
+        {
+            if (String.IsNullOrWhiteSpace(location)) return null;
+            const string marker = "/releases/tag/";
+            int idx = location.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            string tail = location.Substring(idx + marker.Length).Trim();
+            int q = tail.IndexOfAny(new[] { '?', '#', '/' });
+            if (q >= 0) tail = tail.Substring(0, q);
+            tail = Uri.UnescapeDataString(tail).Trim();
+            return tail.Length == 0 ? null : tail;
+        }
+
+        internal static ReleaseInfo BuildFallbackReleaseFromTag(string tag, Version version, Uri proxyUri)
+        {
+            string cleanTag = tag.Trim();
+            string zipName = "Codex-Cli-Profiles-" + cleanTag + "-windows.zip";
+            string baseDownload = DirectDownloadBaseUrl + "/" + Uri.EscapeDataString(cleanTag);
+            return new ReleaseInfo
+            {
+                TagName = cleanTag,
+                Version = version,
+                HtmlUrl = ReleasesPageUrl + "/tag/" + Uri.EscapeDataString(cleanTag),
+                ReleaseNotes = "（当前网络下 GitHub API 匿名配额受限，已通过零配额快速通道定位最新版本；下载时仍将执行强制 SHA-256 完整性校验，完整更新说明可点击「打开发布页」查看。）",
+                AssetName = zipName,
+                AssetDownloadUrl = baseDownload + "/" + zipName,
+                AssetKind = UpdateAssetKind.ZipArchive,
+                ChecksumDownloadUrl = baseDownload + "/" + ChecksumsAssetName,
+                FallbackChecksumDownloadUrl = baseDownload + "/" + zipName + ".sha256",
+                EffectiveProxyUri = proxyUri
             };
         }
 
@@ -128,7 +343,7 @@ namespace CodexCliProfileManager
                 Math.Max(0, v.Revision));
         }
 
-        /// <summary>解析 GitHub /releases/latest 返回的 JSON，提取版本、说明与 Windows 压缩包资源。</summary>
+        /// <summary>解析 GitHub /releases/latest 返回的 JSON，提取版本、日期、体积、digest 与资源链接。</summary>
         internal static ReleaseInfo ParseLatestReleaseJson(string json)
         {
             if (String.IsNullOrWhiteSpace(json)) return null;
@@ -150,6 +365,14 @@ namespace CodexCliProfileManager
             XmlElement root = document.DocumentElement;
             if (root == null) return null;
 
+            string draftText = ReadElementText(root, "draft");
+            string preText = ReadElementText(root, "prerelease");
+            if (String.Equals(draftText, "true", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(preText, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
             string tag = ReadElementText(root, "tag_name");
             Version version;
             if (!TryParseReleaseVersion(tag, out version)) return null;
@@ -161,8 +384,27 @@ namespace CodexCliProfileManager
             string htmlUrl = ReadElementText(root, "html_url");
             if (!String.IsNullOrWhiteSpace(htmlUrl)) info.HtmlUrl = htmlUrl.Trim();
 
+            string publishedAt = (ReadElementText(root, "published_at") ?? "").Trim();
+            int tPos = publishedAt.IndexOf('T');
+            if (tPos == 10) info.PublishedDate = publishedAt.Substring(0, 10);
+
+            string exeName = "";
+            string exeUrl = "";
+            long exeSize = 0;
+            string exeDigest = "";
+
+            string winZipName = "";
+            string winZipUrl = "";
+            long winZipSize = 0;
+            string winZipDigest = "";
+
             string fallbackZipName = "";
             string fallbackZipUrl = "";
+            long fallbackZipSize = 0;
+            string fallbackZipDigest = "";
+
+            string shaSumsUrl = "";
+            string winShaUrl = "";
             string fallbackShaUrl = "";
 
             XmlNodeList assets = root.SelectNodes("assets/item");
@@ -176,91 +418,198 @@ namespace CodexCliProfileManager
                     string url = (ReadElementText(asset, "browser_download_url") ?? "").Trim();
                     if (name.Length == 0 || url.Length == 0) continue;
 
-                    if (name.EndsWith("-windows.zip", StringComparison.OrdinalIgnoreCase))
+                    long size = 0;
+                    Int64.TryParse((ReadElementText(asset, "size") ?? "").Trim(),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out size);
+                    string digest = ParseDigestField(ReadElementText(asset, "digest"));
+
+                    if (String.Equals(name, ExecutableFileName, StringComparison.OrdinalIgnoreCase))
                     {
-                        info.AssetName = name;
-                        info.AssetDownloadUrl = url;
+                        exeName = name;
+                        exeUrl = url;
+                        exeSize = size;
+                        exeDigest = digest;
+                    }
+                    else if (String.Equals(name, ChecksumsAssetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        shaSumsUrl = url;
+                    }
+                    else if (name.EndsWith("-windows.zip", StringComparison.OrdinalIgnoreCase))
+                    {
+                        winZipName = name;
+                        winZipUrl = url;
+                        winZipSize = size;
+                        winZipDigest = digest;
                     }
                     else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && fallbackZipUrl.Length == 0)
                     {
                         fallbackZipName = name;
                         fallbackZipUrl = url;
+                        fallbackZipSize = size;
+                        fallbackZipDigest = digest;
                     }
                     else if (name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
                     {
                         if (name.IndexOf("windows", StringComparison.OrdinalIgnoreCase) >= 0)
-                            info.ChecksumDownloadUrl = url;
+                            winShaUrl = url;
                         else if (fallbackShaUrl.Length == 0)
                             fallbackShaUrl = url;
                     }
                 }
             }
 
-            if (String.IsNullOrEmpty(info.AssetDownloadUrl) && fallbackZipUrl.Length > 0)
+            // 兼容优先：若有 -windows.zip 优先保持与现有校验测试兼容；若仅有独立 EXE（或两者皆有且 SHA256SUMS.txt 齐全时），支持双形态
+            if (winZipUrl.Length > 0)
+            {
+                info.AssetName = winZipName;
+                info.AssetDownloadUrl = winZipUrl;
+                info.AssetSize = winZipSize;
+                info.AssetKind = UpdateAssetKind.ZipArchive;
+                info.AssetDigestSha256 = winZipDigest;
+            }
+            else if (exeUrl.Length > 0)
+            {
+                info.AssetName = exeName;
+                info.AssetDownloadUrl = exeUrl;
+                info.AssetSize = exeSize;
+                info.AssetKind = UpdateAssetKind.Executable;
+                info.AssetDigestSha256 = exeDigest;
+            }
+            else if (fallbackZipUrl.Length > 0)
             {
                 info.AssetName = fallbackZipName;
                 info.AssetDownloadUrl = fallbackZipUrl;
+                info.AssetSize = fallbackZipSize;
+                info.AssetKind = UpdateAssetKind.ZipArchive;
+                info.AssetDigestSha256 = fallbackZipDigest;
             }
-            if (String.IsNullOrEmpty(info.ChecksumDownloadUrl) && fallbackShaUrl.Length > 0)
+
+            if (winShaUrl.Length > 0)
+            {
+                info.ChecksumDownloadUrl = winShaUrl;
+                info.FallbackChecksumDownloadUrl = shaSumsUrl;
+            }
+            else if (shaSumsUrl.Length > 0)
+            {
+                info.ChecksumDownloadUrl = shaSumsUrl;
+                info.FallbackChecksumDownloadUrl = fallbackShaUrl;
+            }
+            else if (fallbackShaUrl.Length > 0)
+            {
                 info.ChecksumDownloadUrl = fallbackShaUrl;
+            }
 
             return info;
         }
 
-        /// <summary>下载发布包、校验 SHA256 并解压出新版 exe 到临时目录，返回新版 exe 完整路径。</summary>
+        internal static string ParseDigestField(string rawDigest)
+        {
+            if (String.IsNullOrWhiteSpace(rawDigest)) return "";
+            string trimmed = rawDigest.Trim();
+            if (trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+                trimmed = trimmed.Substring("sha256:".Length).Trim();
+            return trimmed.Length == 64 && Sha256Regex.IsMatch(trimmed)
+                ? trimmed.ToLowerInvariant()
+                : "";
+        }
+
+        /// <summary>保持旧签名兼容的更新下载准备入口。</summary>
         public static string DownloadAndPrepareExecutable(ReleaseInfo release, int timeoutMs,
             CancellationToken cancellationToken, Action<string> reportProgress)
         {
+            return DownloadAndPrepareExecutable(release, timeoutMs, cancellationToken,
+                delegate(UpdateDownloadProgress p)
+                {
+                    if (reportProgress != null && p != null)
+                        reportProgress(p.Stage);
+                });
+        }
+
+        /// <summary>下载发布包、强制校验 SHA-256 并安全提取新版 exe 到临时目录，返回新版 exe 完整路径。</summary>
+        public static string DownloadAndPrepareExecutable(ReleaseInfo release, int timeoutMs,
+            CancellationToken cancellationToken, Action<UpdateDownloadProgress> reportDetailedProgress)
+        {
             if (release == null || String.IsNullOrWhiteSpace(release.AssetDownloadUrl))
-                throw new InvalidOperationException("该 Release 未附带可下载的 Windows 压缩包，请前往发布页手动下载。");
+                throw new InvalidOperationException("该 Release 未附带可下载的 Windows 安装包，请前往发布页手动下载。");
 
             string stagingDir = Path.Combine(Path.GetTempPath(),
                 "ccpm-update-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingDir);
-            string zipPath = Path.Combine(stagingDir,
-                String.IsNullOrWhiteSpace(release.AssetName) ? "update.zip" : Path.GetFileName(release.AssetName));
+            string assetFileName = String.IsNullOrWhiteSpace(release.AssetName)
+                ? (release.AssetKind == UpdateAssetKind.Executable ? ExecutableFileName : "update.zip")
+                : Path.GetFileName(release.AssetName);
+            string downloadedPath = Path.Combine(stagingDir, assetFileName);
             string extractDir = Path.Combine(stagingDir, "extracted");
 
             try
             {
-                if (reportProgress != null)
-                    reportProgress("正在下载 " + release.DisplayTag + "…");
-                DownloadFile(release.AssetDownloadUrl, zipPath, timeoutMs, cancellationToken,
+                EmitProgress(reportDetailedProgress, "正在连接并下载 " + release.DisplayTag + "…", 0, release.AssetSize, 0);
+
+                Stopwatch speedClock = Stopwatch.StartNew();
+                long lastSampleTicks = 0;
+                long lastSampleBytes = 0;
+                double smoothedSpeed = 0;
+
+                DownloadFile(release.AssetDownloadUrl, downloadedPath, timeoutMs, release.EffectiveProxyUri, cancellationToken,
                     delegate(long received, long total)
                     {
-                        if (reportProgress == null) return;
-                        if (total > 0)
+                        long effectiveTotal = total > 0 ? total : release.AssetSize;
+                        long nowMs = speedClock.ElapsedMilliseconds;
+                        if (nowMs - lastSampleTicks >= 180)
                         {
-                            int percent = (int)Math.Min(100, (received * 100) / total);
-                            reportProgress("正在下载 " + release.DisplayTag + "（" + percent + "%）…");
+                            double dtSec = (nowMs - lastSampleTicks) / 1000.0;
+                            if (dtSec > 0.05)
+                            {
+                                double inst = ((received - lastSampleBytes) / (1024.0 * 1024.0)) / dtSec;
+                                smoothedSpeed = smoothedSpeed <= 0.001 ? inst : (smoothedSpeed * 0.45 + inst * 0.55);
+                            }
+                            lastSampleTicks = nowMs;
+                            lastSampleBytes = received;
+                        }
+
+                        string stage;
+                        if (effectiveTotal > 0)
+                        {
+                            int percent = (int)Math.Min(100, (received * 100) / effectiveTotal);
+                            stage = "正在下载 " + release.DisplayTag + "（" + percent + "%）…";
                         }
                         else
                         {
                             long kb = received / 1024;
-                            reportProgress("正在下载 " + release.DisplayTag + "（" + kb + " KB）…");
+                            stage = "正在下载 " + release.DisplayTag + "（" + kb + " KB）…";
                         }
+                        EmitProgress(reportDetailedProgress, stage, received, effectiveTotal, smoothedSpeed);
                     });
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (!String.IsNullOrWhiteSpace(release.ChecksumDownloadUrl))
+                EmitProgress(reportDetailedProgress, "正在强制校验 SHA-256 完整性…", release.AssetSize, release.AssetSize, 0);
+                string expectedSha256 = ResolveExpectedSha256(release, assetFileName, timeoutMs, cancellationToken);
+                if (String.IsNullOrEmpty(expectedSha256))
                 {
-                    if (reportProgress != null)
-                        reportProgress("正在校验 SHA256 完整性…");
-                    string shaText = DownloadString(release.ChecksumDownloadUrl, timeoutMs, false, cancellationToken);
-                    string expected = ParseSha256Text(shaText);
-                    if (String.IsNullOrEmpty(expected))
-                        throw new InvalidOperationException("校验文件格式无效，无法验证下载包完整性。");
-                    string actual = ComputeFileSha256(zipPath);
-                    if (!String.Equals(actual, expected, StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("下载包 SHA256 校验不一致，已中止更新以保障安全。");
+                    throw new UpdateNetworkException(UpdateErrorKind.VerificationFailed,
+                        "未找到该版本的 SHA-256 校验摘要（SHA256SUMS.txt / .sha256），已中止自动替换以保障安全。");
+                }
+
+                string actualSha256 = ComputeFileSha256(downloadedPath);
+                if (!String.Equals(actualSha256, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new UpdateNetworkException(UpdateErrorKind.VerificationFailed,
+                        "下载包 SHA-256 校验不一致（预期 " + expectedSha256.Substring(0, 12) + "…，实际 " +
+                        actualSha256.Substring(0, 12) + "…），已中止更新以保障安全。");
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                if (reportProgress != null)
-                    reportProgress("正在解压更新包…");
 
-                return ExtractExecutableFromZip(zipPath, extractDir);
+                if (release.AssetKind == UpdateAssetKind.Executable ||
+                    downloadedPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    ValidatePeExecutable(downloadedPath);
+                    return downloadedPath;
+                }
+
+                EmitProgress(reportDetailedProgress, "正在安全解压更新包…", release.AssetSize, release.AssetSize, 0);
+                return ExtractExecutableFromZip(downloadedPath, extractDir);
             }
             catch
             {
@@ -269,29 +618,95 @@ namespace CodexCliProfileManager
             }
         }
 
+        private static string ResolveExpectedSha256(ReleaseInfo release, string assetFileName,
+            int timeoutMs, CancellationToken cancellationToken)
+        {
+            string[] urls = new[] { release.ChecksumDownloadUrl, release.FallbackChecksumDownloadUrl };
+            foreach (string url in urls)
+            {
+                if (String.IsNullOrWhiteSpace(url)) continue;
+                try
+                {
+                    string shaText = DownloadString(url, timeoutMs, false, release.EffectiveProxyUri, cancellationToken);
+                    string matched = ParseSha256ForAsset(shaText, assetFileName);
+                    if (!String.IsNullOrEmpty(matched)) return matched;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch
+                {
+                    // 当前校验源获取失败时继续尝试备用校验源或 GitHub API 原生 digest。
+                }
+            }
+
+            if (!String.IsNullOrWhiteSpace(release.AssetDigestSha256))
+                return ParseDigestField(release.AssetDigestSha256);
+
+            return null;
+        }
+
+        private static void EmitProgress(Action<UpdateDownloadProgress> callback, string stage,
+            long received, long total, double speedMbps)
+        {
+            if (callback == null) return;
+            callback(new UpdateDownloadProgress
+            {
+                Stage = stage,
+                ReceivedBytes = received,
+                TotalBytes = total,
+                SpeedMegabytesPerSec = speedMbps
+            });
+        }
+
+        /// <summary>
+        /// 从 ZIP 中仅流式提取主程序 CodexCliProfileManager.exe，施加 64 MB 严格解压上限防止解压炸弹，并校验 PE 头。
+        /// </summary>
         internal static string ExtractExecutableFromZip(string zipPath, string extractDir)
         {
             Directory.CreateDirectory(extractDir);
-            ZipFile.ExtractToDirectory(zipPath, extractDir);
+            string targetExe = Path.Combine(extractDir, ExecutableFileName);
 
-            string direct = Path.Combine(extractDir, ExecutableFileName);
-            string found = File.Exists(direct) ? direct : null;
-            if (found == null)
+            using (FileStream fs = File.OpenRead(zipPath))
+            using (var archive = new ZipArchive(fs, ZipArchiveMode.Read))
             {
-                foreach (string candidate in Directory.GetFiles(extractDir, "*.exe", SearchOption.AllDirectories))
+                ZipArchiveEntry matchedEntry = null;
+                foreach (ZipArchiveEntry entry in archive.Entries)
                 {
-                    if (String.Equals(Path.GetFileName(candidate), ExecutableFileName, StringComparison.OrdinalIgnoreCase))
+                    string entryFileName = Path.GetFileName(entry.FullName.Replace('\\', '/'));
+                    if (String.Equals(entryFileName, ExecutableFileName, StringComparison.OrdinalIgnoreCase))
                     {
-                        found = candidate;
-                        break;
+                        matchedEntry = entry;
+                        if (String.Equals(entry.FullName, ExecutableFileName, StringComparison.OrdinalIgnoreCase))
+                            break;
+                    }
+                }
+
+                if (matchedEntry == null)
+                    throw new InvalidOperationException("更新压缩包中未找到 " + ExecutableFileName + "。");
+
+                if (matchedEntry.Length > MaxExtractedExecutableBytes)
+                    throw new InvalidOperationException("更新包内可执行文件声明体积超过 64 MB 安全上限，已中止解压。");
+
+                long totalWritten = 0;
+                byte[] buffer = new byte[32768];
+                using (Stream entryStream = matchedEntry.Open())
+                using (FileStream outStream = File.Create(targetExe))
+                {
+                    int read;
+                    while ((read = entryStream.Read(buffer, 0, buffer.Length)) > 0)
+                    {
+                        totalWritten += read;
+                        if (totalWritten > MaxExtractedExecutableBytes)
+                            throw new InvalidOperationException("更新包解压数据超过 64 MB 安全上限，已中止更新。");
+                        outStream.Write(buffer, 0, read);
                     }
                 }
             }
-            if (found == null)
-                throw new InvalidOperationException("更新压缩包中未找到 " + ExecutableFileName + "。");
 
-            ValidatePeExecutable(found);
-            return found;
+            ValidatePeExecutable(targetExe);
+            return targetExe;
         }
 
         /// <summary>
@@ -392,6 +807,38 @@ namespace CodexCliProfileManager
             }
         }
 
+        /// <summary>
+        /// 从 SHA256SUMS.txt（多行 "hash  filename"）或单文件 .sha256 中解析指定资产名的 SHA-256。
+        /// </summary>
+        internal static string ParseSha256ForAsset(string text, string assetFileName)
+        {
+            if (String.IsNullOrWhiteSpace(text)) return null;
+            string cleaned = text.TrimStart('\uFEFF');
+            string[] lines = cleaned.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+
+            if (!String.IsNullOrWhiteSpace(assetFileName))
+            {
+                foreach (string rawLine in lines)
+                {
+                    string line = rawLine.Trim().TrimStart('\uFEFF');
+                    if (line.Length < 64) continue;
+                    Match m = Sha256Regex.Match(line);
+                    if (!m.Success || m.Index > 0) continue;
+                    string remainder = line.Substring(m.Length).Trim().TrimStart('*').Trim();
+                    if (remainder.Length == 0) continue;
+                    string listedName = Path.GetFileName(remainder.Replace('\\', '/'));
+                    if (String.Equals(listedName, assetFileName, StringComparison.OrdinalIgnoreCase))
+                        return m.Groups[1].Value.ToLowerInvariant();
+                }
+            }
+
+            // 单行无文件名（或仅单资产 .sha256 文件）时回退首条 64 位十六进制摘要
+            if (lines.Length == 1)
+                return ParseSha256Text(lines[0]);
+
+            return null;
+        }
+
         internal static string ParseSha256Text(string text)
         {
             if (String.IsNullOrWhiteSpace(text)) return null;
@@ -414,7 +861,7 @@ namespace CodexCliProfileManager
         private static void ValidatePeExecutable(string filePath)
         {
             var info = new FileInfo(filePath);
-            if (!info.Exists || info.Length < 1024)
+            if (!info.Exists || info.Length < 1024 || info.Length > MaxExtractedExecutableBytes)
                 throw new InvalidOperationException("解压出的可执行文件大小异常，已中止替换。");
             using (var stream = File.OpenRead(filePath))
             {
@@ -425,11 +872,11 @@ namespace CodexCliProfileManager
             }
         }
 
-        private static string DownloadString(string url, int timeoutMs, bool githubApi,
+        private static string DownloadString(string url, int timeoutMs, bool githubApi, Uri proxyUri,
             CancellationToken cancellationToken)
         {
             EnsureTls();
-            var request = CreateRequest(url, timeoutMs, githubApi);
+            var request = CreateRequest(url, timeoutMs, githubApi, proxyUri);
             using (cancellationToken.Register(delegate
             {
                 try { request.Abort(); }
@@ -456,11 +903,12 @@ namespace CodexCliProfileManager
             }
         }
 
-        private static void DownloadFile(string url, string destinationPath, int timeoutMs,
+        private static void DownloadFile(string url, string destinationPath, int timeoutMs, Uri proxyUri,
             CancellationToken cancellationToken, Action<long, long> onProgress)
         {
             EnsureTls();
-            var request = CreateRequest(url, timeoutMs, false);
+            var request = CreateRequest(url, timeoutMs, false, proxyUri);
+            request.ReadWriteTimeout = Math.Min(Math.Max(timeoutMs, ChunkIdleTimeoutMs), 30000);
             using (cancellationToken.Register(delegate
             {
                 try { request.Abort(); }
@@ -476,15 +924,21 @@ namespace CodexCliProfileManager
                     {
                         if (input == null)
                             throw new InvalidOperationException("下载响应为空。");
+                        if (input.CanTimeout)
+                            input.ReadTimeout = ChunkIdleTimeoutMs;
                         long total = response.ContentLength;
+                        if (total > MaxExtractedExecutableBytes)
+                            throw new InvalidOperationException("更新包大小超过 64 MB 安全限制，已中止下载。");
                         long received = 0;
                         byte[] buffer = new byte[16384];
                         int read;
                         while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            output.Write(buffer, 0, read);
                             received += read;
+                            if (received > MaxExtractedExecutableBytes)
+                                throw new InvalidOperationException("更新包已下载字节超过 64 MB 安全限制，已中止下载。");
+                            output.Write(buffer, 0, read);
                             if (onProgress != null) onProgress(received, total);
                         }
                     }
@@ -495,17 +949,27 @@ namespace CodexCliProfileManager
                         throw new OperationCanceledException(cancellationToken);
                     throw TranslateWebException(ex);
                 }
+                catch (IOException ex)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                        throw new OperationCanceledException(cancellationToken);
+                    throw new UpdateNetworkException(UpdateErrorKind.Timeout,
+                        "下载更新包时连接中断或单块超过 20 秒无数据响应：" + ex.Message, ex);
+                }
             }
         }
 
-        private static HttpWebRequest CreateRequest(string url, int timeoutMs, bool githubApi)
+        private static HttpWebRequest CreateRequest(string url, int timeoutMs, bool githubApi, Uri proxyUri)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET";
             request.Timeout = timeoutMs;
-            request.ReadWriteTimeout = timeoutMs;
+            request.ReadWriteTimeout = Math.Min(Math.Max(timeoutMs, ChunkIdleTimeoutMs), 30000);
             request.AllowAutoRedirect = true;
+            request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             request.UserAgent = "CodexCliProfileManager/" + AppVersion.Semantic;
+            if (proxyUri != null)
+                request.Proxy = new WebProxy(proxyUri);
             if (githubApi)
                 request.Accept = "application/vnd.github+json";
             return request;
@@ -522,11 +986,8 @@ namespace CodexCliProfileManager
                 int status = (int)response.StatusCode;
                 if (status == 403 || status == 429)
                 {
-                    string remaining = response.Headers["X-RateLimit-Remaining"];
-                    if (status == 429 || remaining == "0" ||
-                        (ex.Message != null && ex.Message.IndexOf("403", StringComparison.Ordinal) >= 0))
-                        return new UpdateNetworkException(UpdateErrorKind.RateLimited,
-                            "GitHub API 访问频率受限（HTTP " + status + "），暂时无法直连获取版本信息。", ex);
+                    return new UpdateNetworkException(UpdateErrorKind.RateLimited,
+                        "GitHub API 匿名访问频率受限（HTTP " + status + "），暂时无法获取版本详情。", ex);
                 }
                 if (status == 404)
                     return new UpdateNetworkException(UpdateErrorKind.Other,
@@ -535,7 +996,7 @@ namespace CodexCliProfileManager
 
             if (ex.Status == WebExceptionStatus.Timeout)
                 return new UpdateNetworkException(UpdateErrorKind.Timeout,
-                    "直连 GitHub 超时，可能是当前网络较慢或需要代理。", ex);
+                    "直连 GitHub 超时，可能是当前网络较慢或代理未开启。", ex);
 
             return new UpdateNetworkException(UpdateErrorKind.NetworkError,
                 "无法连接到 GitHub：" + ex.Message, ex);
@@ -564,6 +1025,9 @@ namespace CodexCliProfileManager
             try
             {
                 ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+                if (ServicePointManager.DefaultConnectionLimit < 32)
+                    ServicePointManager.DefaultConnectionLimit = 32;
+                ServicePointManager.Expect100Continue = false;
             }
             catch
             {

@@ -6,30 +6,37 @@ using System.Windows.Forms;
 namespace CodexCliProfileManager
 {
     /// <summary>
-    /// 轻量等宽代码编辑框（参考 CC-Switch 风格）：带左侧同步行号栏、淡边框与 Ctrl+A 快捷键。
+    /// 轻量等宽代码编辑框：优先使用 Cascadia Mono 字体栈，通过 EM_LINEINDEX + EM_POSFROMCHAR
+    /// 读取每一行真实像素 Y 坐标实现零偏移行号栏，并支持深浅色主题无缝切换。
     /// </summary>
     internal sealed class CodeEditorBox : UserControl
     {
         private const int EmGetFirstVisibleLine = 0x00CE;
+        private const int EmLineIndex = 0x00BB;
+        private const int EmPosFromChar = 0x00D6;
+        private const int EditorTopPadding = 4;
 
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+        private readonly Panel surface;
+        private readonly Panel editorHost;
         private readonly LineNumberGutter gutter;
         private readonly CodeTextBox editor;
+        private ThemePalette currentPalette = ThemePalette.Light;
 
         public event EventHandler CodeTextChanged;
 
         public CodeEditorBox()
         {
-            BackColor = Color.FromArgb(220, 229, 232);
+            BackColor = currentPalette.Divider;
             Padding = new Padding(1);
 
-            var surface = new Panel();
+            surface = new Panel();
             surface.Dock = DockStyle.Fill;
-            surface.BackColor = Color.White;
+            surface.BackColor = currentPalette.InputBack;
 
-            var codeFont = new Font("Consolas", 9.5F);
+            Font codeFont = WinTheme.CreateCodeFont(9.5F);
 
             editor = new CodeTextBox();
             editor.Dock = DockStyle.Fill;
@@ -40,16 +47,21 @@ namespace CodexCliProfileManager
             editor.ScrollBars = ScrollBars.Both;
             editor.BorderStyle = BorderStyle.None;
             editor.Font = codeFont;
-            editor.BackColor = Color.White;
-            editor.ForeColor = Color.FromArgb(28, 43, 50);
+            editor.BackColor = currentPalette.InputBack;
+            editor.ForeColor = currentPalette.Ink;
             editor.TextChanged += delegate
             {
+                UpdateGutterWidth();
                 gutter.Invalidate();
                 EventHandler handler = CodeTextChanged;
                 if (handler != null) handler(this, EventArgs.Empty);
             };
             editor.Scrolled += delegate { gutter.Invalidate(); };
-            editor.Resize += delegate { gutter.Invalidate(); };
+            editor.Resize += delegate
+            {
+                UpdateGutterWidth();
+                gutter.Invalidate();
+            };
             editor.KeyDown += delegate(object sender, KeyEventArgs e)
             {
                 if (e.Control && e.KeyCode == Keys.A)
@@ -61,18 +73,41 @@ namespace CodexCliProfileManager
 
             gutter = new LineNumberGutter(editor);
             gutter.Dock = DockStyle.Left;
-            gutter.Width = 42;
+            gutter.Width = 44;
             gutter.Font = codeFont;
 
-            var editorHost = new Panel();
+            editorHost = new Panel();
             editorHost.Dock = DockStyle.Fill;
-            editorHost.BackColor = Color.White;
-            editorHost.Padding = new Padding(6, 4, 4, 4);
+            editorHost.BackColor = currentPalette.InputBack;
+            editorHost.Padding = new Padding(6, EditorTopPadding, 4, 4);
             editorHost.Controls.Add(editor);
 
             surface.Controls.Add(editorHost);
             surface.Controls.Add(gutter);
             Controls.Add(surface);
+        }
+
+        private void UpdateGutterWidth()
+        {
+            int lineCount = Math.Max(1, editor.Lines.Length);
+            string sample = Math.Max(99, lineCount).ToString();
+            int measured = TextRenderer.MeasureText(sample, gutter.Font).Width + 20;
+            int targetWidth = Math.Max(44, measured);
+            if (gutter.Width != targetWidth)
+                gutter.Width = targetWidth;
+        }
+
+        public void ApplyTheme(ThemePalette palette)
+        {
+            currentPalette = palette ?? ThemePalette.Light;
+            BackColor = currentPalette.Divider;
+            Color editorBg = editor.ReadOnly ? currentPalette.InputReadOnlyBack : currentPalette.InputBack;
+            surface.BackColor = editorBg;
+            editorHost.BackColor = editorBg;
+            editor.BackColor = editorBg;
+            editor.ForeColor = currentPalette.Ink;
+            gutter.ApplyPalette(currentPalette);
+            Invalidate();
         }
 
         public string CodeText
@@ -86,6 +121,7 @@ namespace CodexCliProfileManager
                 editor.SelectionStart = 0;
                 editor.SelectionLength = 0;
                 if (editor.IsHandleCreated) editor.ScrollToCaret();
+                UpdateGutterWidth();
                 gutter.Invalidate();
             }
         }
@@ -96,8 +132,10 @@ namespace CodexCliProfileManager
             set
             {
                 editor.ReadOnly = value;
-                editor.BackColor = value ? Color.FromArgb(249, 251, 252) : Color.White;
-                if (editor.Parent != null) editor.Parent.BackColor = editor.BackColor;
+                Color bg = value ? currentPalette.InputReadOnlyBack : currentPalette.InputBack;
+                editor.BackColor = bg;
+                editorHost.BackColor = bg;
+                surface.BackColor = bg;
             }
         }
 
@@ -129,15 +167,24 @@ namespace CodexCliProfileManager
         private sealed class LineNumberGutter : Control
         {
             private readonly TextBox target;
+            private Color borderColor = ThemePalette.Light.Divider;
 
             public LineNumberGutter(TextBox target)
             {
                 this.target = target;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                     ControlStyles.ResizeRedraw | ControlStyles.UserPaint, true);
-                BackColor = Color.FromArgb(244, 247, 248);
-                ForeColor = Color.FromArgb(136, 152, 160);
+                BackColor = ThemePalette.Light.GutterBack;
+                ForeColor = ThemePalette.Light.GutterInk;
                 TabStop = false;
+            }
+
+            public void ApplyPalette(ThemePalette palette)
+            {
+                BackColor = palette.GutterBack;
+                ForeColor = palette.GutterInk;
+                borderColor = palette.Divider;
+                Invalidate();
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -145,23 +192,38 @@ namespace CodexCliProfileManager
                 Rectangle rect = ClientRectangle;
                 using (var bg = new SolidBrush(BackColor))
                     e.Graphics.FillRectangle(bg, rect);
-                using (var border = new Pen(Color.FromArgb(228, 235, 238)))
+                using (var border = new Pen(borderColor))
                     e.Graphics.DrawLine(border, rect.Right - 1, 0, rect.Right - 1, rect.Bottom);
 
                 if (!target.IsHandleCreated) return;
                 int firstLine = SendMessage(target.Handle, EmGetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero).ToInt32();
                 int lineCount = Math.Max(1, target.Lines.Length);
-                int lineHeight = Math.Max(12, TextRenderer.MeasureText(e.Graphics, "0", Font).Height);
+                int lineHeight = Math.Max(13, TextRenderer.MeasureText(e.Graphics, "0", Font).Height);
+                int textLen = target.TextLength;
 
-                int y = 4;
-                int line = firstLine;
-                while (y < rect.Height && line < lineCount)
+                int fallbackY = EditorTopPadding;
+                for (int line = firstLine; line < lineCount; line++)
                 {
-                    var lineRect = new Rectangle(0, y, rect.Width - 8, lineHeight);
-                    TextRenderer.DrawText(e.Graphics, (line + 1).ToString(), Font, lineRect, ForeColor,
-                        TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPadding);
-                    y += lineHeight;
-                    line++;
+                    int y = fallbackY;
+                    int charIdx = SendMessage(target.Handle, EmLineIndex, (IntPtr)line, IntPtr.Zero).ToInt32();
+                    if (charIdx >= 0 && charIdx < textLen)
+                    {
+                        long pos = SendMessage(target.Handle, EmPosFromChar, (IntPtr)charIdx, IntPtr.Zero).ToInt64();
+                        if (pos >= 0)
+                        {
+                            short exactY = (short)((pos >> 16) & 0xFFFF);
+                            y = exactY + EditorTopPadding;
+                        }
+                    }
+
+                    if (y > rect.Height) break;
+                    if (y + lineHeight >= 0)
+                    {
+                        var lineRect = new Rectangle(0, y, rect.Width - 8, lineHeight);
+                        TextRenderer.DrawText(e.Graphics, (line + 1).ToString(), Font, lineRect, ForeColor,
+                            TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPadding);
+                    }
+                    fallbackY = y + lineHeight;
                 }
             }
         }

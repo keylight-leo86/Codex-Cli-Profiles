@@ -51,7 +51,7 @@ namespace CodexCliProfileManager
             var sb = new StringBuilder();
             AppendOptionsObject(sb, safe, "");
             sb.AppendLine();
-            AtomicFile.WriteAllText(path, sb.ToString());
+            AtomicFile.WriteAllText(path, sb.ToString(), false);
         }
 
         // ---------- 表单 -> 格式化 JSON ----------
@@ -469,7 +469,7 @@ namespace CodexCliProfileManager
                 Model = s.Model,
                 BaseUrl = s.BaseUrl,
                 MainKeyEnv = s.MainKeyEnv,
-                MainApiKey = s.MainApiKey,
+                MainApiKey = AppSettings.CleanApiKey(s.MainApiKey),
                 MainApiKeyProtected = s.MainApiKeyProtected,
                 Reasoning = s.Reasoning,
                 ServiceTier = s.ServiceTier,
@@ -481,10 +481,16 @@ namespace CodexCliProfileManager
                 NoAltScreen = s.NoAltScreen,
                 UnixShellEnabled = s.UnixShellEnabled,
                 BashPath = s.BashPath,
+                TerminalHost = s.TerminalHost,
                 SessionIsolationEnabled = s.SessionIsolationEnabled,
                 SessionIsolationHome = s.SessionIsolationHome,
                 SelectedProviderId = s.SelectedProviderId,
-                SelectedModel = s.SelectedModel
+                SelectedModel = s.SelectedModel,
+                ThemeMode = s.ThemeMode,
+                WindowWidth = s.WindowWidth,
+                WindowHeight = s.WindowHeight,
+                DevPanelExpanded = s.DevPanelExpanded,
+                SkippedUpdateVersion = s.SkippedUpdateVersion
             };
         }
 

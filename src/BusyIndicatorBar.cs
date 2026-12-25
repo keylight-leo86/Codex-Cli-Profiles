@@ -6,13 +6,14 @@ using System.Windows.Forms;
 namespace CodexCliProfileManager
 {
     /// <summary>
-    /// 3px 细长青绿流光进度条：空闲时退化为柔和分隔线，运行后台任务时平滑流动，不阻塞用户操作。
+    /// 3px 细长青绿流光进度条：空闲时退化为柔和分隔线，运行后台任务时平滑流动，支持深浅色主题同步。
     /// </summary>
     internal sealed class BusyIndicatorBar : Control
     {
-        private readonly Color trackColor;
-        private readonly Color accentColor;
-        private readonly Color idleDividerColor;
+        private Color idleSurfaceColor = Color.White;
+        private Color trackColor;
+        private Color accentColor;
+        private Color idleDividerColor;
         private readonly Timer animationTimer;
         private float phase;
         private bool active;
@@ -37,6 +38,16 @@ namespace CodexCliProfileManager
                 if (phase > 1.4F) phase = -0.4F;
                 Invalidate();
             };
+        }
+
+        public void ApplyTheme(ThemePalette palette)
+        {
+            if (palette == null) return;
+            idleSurfaceColor = palette.Surface;
+            trackColor = palette.AccentSurface;
+            accentColor = palette.Accent;
+            idleDividerColor = palette.Divider;
+            Invalidate();
         }
 
         public bool Active
@@ -66,7 +77,7 @@ namespace CodexCliProfileManager
 
             if (!active)
             {
-                using (var bg = new SolidBrush(Color.White))
+                using (var bg = new SolidBrush(idleSurfaceColor))
                     e.Graphics.FillRectangle(bg, rect);
                 using (var line = new SolidBrush(idleDividerColor))
                     e.Graphics.FillRectangle(line, 0, rect.Height - 1, rect.Width, 1);

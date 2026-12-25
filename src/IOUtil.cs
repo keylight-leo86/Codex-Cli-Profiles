@@ -4,34 +4,48 @@ using System.Text;
 
 namespace CodexCliProfileManager
 {
-    /// <summary>原子写入：目标已存在时用 File.Replace 原子替换并自动保留 .bak 备份。</summary>
+    /// <summary>
+    /// 原子写入：采用随机后缀临时文件彻底避免并发写碰撞；
+    /// keepBackup=true（默认，用于用户 .config.toml）时用 File.Replace 原子替换并保留 .bak；
+    /// keepBackup=false（用于内部 settings/providers 状态文件）时替换后自动清理临时备份，不留历史密文残留。
+    /// </summary>
     internal static class AtomicFile
     {
-        public static void WriteAllText(string path, string content)
+        public static void WriteAllText(string path, string content, bool keepBackup = true)
         {
             string directory = Path.GetDirectoryName(path);
             if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
-            string temp = path + ".tmp";
+            string suffix = Guid.NewGuid().ToString("N").Substring(0, 8);
+            string temp = path + "." + suffix + ".tmp";
             File.WriteAllText(temp, content, new UTF8Encoding(false));
             try
             {
                 if (File.Exists(path))
                 {
-                    string backup = path + ".bak";
+                    string backup = keepBackup ? (path + ".bak") : (path + "." + suffix + ".bak.tmp");
                     try
                     {
-                        // NTFS 上原子替换：temp 替换 path，旧内容落为 .bak，temp 被自动删除。
                         File.Replace(temp, path, backup, true);
+                        if (!keepBackup)
+                        {
+                            TryDeleteSilently(backup);
+                            TryDeleteSilently(path + ".bak");
+                        }
                         return;
                     }
                     catch (IOException)
                     {
-                        // 目标被占用（如 codex 正在读取）等情况回退到覆盖复制。
                     }
                     catch (UnauthorizedAccessException)
                     {
                     }
+                    finally
+                    {
+                        if (!keepBackup)
+                            TryDeleteSilently(backup);
+                    }
                     File.Copy(temp, path, true);
+                    if (!keepBackup) TryDeleteSilently(path + ".bak");
                     TryDeleteSilently(temp);
                 }
                 else
@@ -45,6 +59,7 @@ namespace CodexCliProfileManager
                         File.Copy(temp, path, true);
                         TryDeleteSilently(temp);
                     }
+                    if (!keepBackup) TryDeleteSilently(path + ".bak");
                 }
             }
             finally

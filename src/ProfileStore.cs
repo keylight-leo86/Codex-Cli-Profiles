@@ -67,10 +67,25 @@ namespace CodexCliProfileManager
                     if (ManagedTomlParser.TryParse(content, out parsed, out parseError))
                     {
                         summary.Model = parsed.Model;
+                        if (parsed.HasProviderSection)
+                        {
+                            summary.ProviderModeLabel = parsed.ChatCompletionsMode ? "Chat 桥接" : "Responses";
+                            summary.ProviderDisplay = !String.IsNullOrWhiteSpace(parsed.ProviderName)
+                                ? parsed.ProviderName : parsed.ProviderSectionId;
+                            summary.BaseUrl = parsed.BaseUrl ?? "";
+                        }
+                        else
+                        {
+                            summary.ProviderModeLabel = "OpenAI 内置";
+                            summary.ProviderDisplay = "OpenAI";
+                            summary.BaseUrl = "";
+                        }
                     }
                     else
                     {
                         summary.Model = "";
+                        summary.ProviderModeLabel = "—";
+                        summary.ProviderDisplay = "—";
                         summary.ParseError = parseError;
                     }
                     result.Add(summary);

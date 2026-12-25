@@ -29,6 +29,11 @@ namespace CodexCliProfileManager
         public const int ModeOpenAiBuiltIn = 1;
         public const int ModeCustomChatCompletions = 2;
 
+        public const string TerminalAuto = "auto";
+        public const string TerminalWindowsTerminal = "wt";
+        public const string TerminalPowerShell7 = "pwsh";
+        public const string TerminalWindowsPowerShell = "powershell";
+
         public string Profile = "cli-managed";
         public int ProviderModeIndex = ModeCustomResponses;
         public string ProviderId = "cli_provider";
@@ -46,12 +51,20 @@ namespace CodexCliProfileManager
         public string LaunchArgs = "";
         public CodexPermissions LaunchPermissions = CodexPermissions.Inherit;
         public bool NoAltScreen = true;
-        public bool UnixShellEnabled = false;   // Unix 执行环境（Git Bash）
-        public string BashPath = "";            // 留空时自动检测
-        public bool SessionIsolationEnabled = false;  // 彻底会话隔离（独立 CODEX_HOME）
-        public string SessionIsolationHome = "";      // 留空用默认 %LOCALAPPDATA%\...\codex-home
+        public bool UnixShellEnabled = false;       // Unix 执行环境（Git Bash）
+        public string BashPath = "";                // 留空时自动检测
+        public string TerminalHost = TerminalAuto;  // auto / wt / pwsh / powershell
+        public bool SessionIsolationEnabled = false;
+        public string SessionIsolationHome = "";
         public string SelectedProviderId = "";
         public string SelectedModel = "";
+
+        // 界面与更新偏好持久化（对齐 JMComic Downloader GUI v2.1.0）
+        public AppThemeMode ThemeMode = AppThemeMode.Auto;
+        public int WindowWidth;
+        public int WindowHeight;
+        public bool DevPanelExpanded;
+        public string SkippedUpdateVersion = "";
 
         public bool CustomProviderMode
         {
@@ -65,6 +78,57 @@ namespace CodexCliProfileManager
         public bool ChatCompletionsMode
         {
             get { return ProviderModeIndex == ModeCustomChatCompletions; }
+        }
+
+        /// <summary>
+        /// 清洗粘贴进来的 API Key：去除首尾空白、换行符、包裹引号以及误带的 "Bearer " 前缀。
+        /// </summary>
+        public static string CleanApiKey(string raw)
+        {
+            if (String.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Replace("\r", "").Replace("\n", "").Trim();
+            bool changed = true;
+            while (changed && s.Length > 0)
+            {
+                changed = false;
+                if (s.Length >= 2 &&
+                    ((s[0] == '"' && s[s.Length - 1] == '"') || (s[0] == '\'' && s[s.Length - 1] == '\'')))
+                {
+                    s = s.Substring(1, s.Length - 2).Trim();
+                    changed = true;
+                }
+                if (s.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) && s.Length > 7)
+                {
+                    string rest = s.Substring(7).Trim();
+                    if (rest.Length > 0)
+                    {
+                        s = rest;
+                        changed = true;
+                    }
+                }
+            }
+            return s;
+        }
+
+        /// <summary>清洗粘贴进来的 Base URL：去除首尾空白、换行符与包裹引号。</summary>
+        public static string CleanBaseUrl(string raw)
+        {
+            if (String.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim();
+            if (s.Length >= 2 &&
+                ((s[0] == '"' && s[s.Length - 1] == '"') || (s[0] == '\'' && s[s.Length - 1] == '\'')))
+            {
+                s = s.Substring(1, s.Length - 2).Trim();
+            }
+            return s.Replace("\r", "").Replace("\n", "").Trim();
+        }
+
+        public static string NormalizeTerminalHost(string raw)
+        {
+            string norm = (raw ?? "").Trim().ToLowerInvariant();
+            if (norm == TerminalWindowsTerminal || norm == TerminalPowerShell7 || norm == TerminalWindowsPowerShell)
+                return norm;
+            return TerminalAuto;
         }
     }
 
@@ -90,6 +154,9 @@ namespace CodexCliProfileManager
         public string Name;
         public string FilePath;
         public string Model = "";
+        public string ProviderModeLabel = "";
+        public string ProviderDisplay = "";
+        public string BaseUrl = "";
         public DateTime ModifiedUtc;
         public string ParseError;
 

@@ -15,17 +15,26 @@ namespace CodexCliProfileManager
 {
     internal sealed partial class MainForm : Form
     {
-        private static readonly Color Canvas = Color.FromArgb(244, 247, 248);
-        private static readonly Color Ink = Color.FromArgb(24, 39, 45);
-        private static readonly Color Muted = Color.FromArgb(80, 99, 108);
-        private static readonly Color Accent = Color.FromArgb(0, 105, 97);
-        private static readonly Color AccentSurface = Color.FromArgb(230, 245, 241);
-        private static readonly Color NeutralSurface = Color.FromArgb(236, 241, 244);
-        private static readonly Color DisabledSurface = Color.FromArgb(233, 238, 240);
-        private static readonly Color DisabledInk = Color.FromArgb(152, 166, 173);
-        private static readonly Color DividerColor = Color.FromArgb(220, 229, 232);
-        private static readonly Color WarningSurface = Color.FromArgb(255, 242, 224);
-        private static readonly Color WarningInk = Color.FromArgb(130, 62, 14);
+        private enum ButtonRole
+        {
+            Primary,
+            SoftAccent,
+            Neutral,
+            SurfaceNeutral,
+            Warning
+        }
+
+        private sealed class ButtonRoleMeta
+        {
+            public ButtonRole Role;
+            public string Glyph;
+
+            public ButtonRoleMeta(ButtonRole role, string glyph = null)
+            {
+                Role = role;
+                Glyph = glyph;
+            }
+        }
 
         private readonly string codexHome;
         private readonly string settingsPath;
@@ -35,6 +44,15 @@ namespace CodexCliProfileManager
         private readonly string customOptionsPath;
         private readonly ProviderStore providerStore;
         private readonly ProfileStore profileStore;
+
+        private AppThemeMode themeMode = AppThemeMode.Auto;
+        private ThemePalette currentPalette = ThemePalette.Light;
+        private bool appliedDarkMode;
+        private bool showingJsonDevTab = true;
+        private string skippedUpdateVersion = "";
+        private DateTime upToDateBadgeUntilUtc = DateTime.MinValue;
+        private Size lastNormalWindowSize;
+
         private bool refreshingProviders;
         private bool refreshingModelChoices;
         private bool refreshingModelOptions;
@@ -44,17 +62,35 @@ namespace CodexCliProfileManager
         private string preferredReasoning = "";
         private string preferredSpeed = "auto";
 
+        private TableLayoutPanel headerPanel;
+        private Label headerTerminalMark;
+        private Label headerTitleLabel;
+        private RoundedPillButton pillVersion;
+        private RoundedPillButton pillCheckUpdates;
+        private RoundedPillButton btnUpdateAvailable;
+        private FlowLayoutPanel themeSegmentHost;
+        private RoundedPillButton pillThemeAuto;
+        private RoundedPillButton pillThemeLight;
+        private RoundedPillButton pillThemeDark;
+
         private BusyIndicatorBar busyBar;
+        private ThemedTabControl navTabs;
+        private TabPage mainModelTabPage;
+        private TabPage launchTabPage;
+        private TabPage profilesTabPage;
+        private TabPage sessionsTabPage;
+        private TableLayoutPanel toolbarPanel;
+        private TableLayoutPanel statusBarPanel;
+
         private Button btnCancelTask;
         private System.Windows.Forms.Timer elapsedTimer;
+        private System.Windows.Forms.Timer systemMonitorTimer;
         private Stopwatch taskStopwatch;
         private CancellationTokenSource activeTaskCts;
         private string activeTaskMessage = "";
         private Control activeTaskButton;
         private string activeTaskButtonOriginalText;
 
-        private RoundedPillButton btnUpdateAvailable;
-        private Button btnCheckUpdates;
         private ReleaseInfo availableUpdate;
         private bool startupUpdateCheckStarted;
 
@@ -80,6 +116,9 @@ namespace CodexCliProfileManager
         private ComboBox cmbServiceTier;
         private CheckBox chkSupportsWebSockets;
         private ComboBox cmbLaunchPermissions;
+        private TableLayoutPanel permissionsPanel;
+        private Label permissionsHeadingLabel;
+        private Label permissionsDescriptionLabel;
 
         private Panel devConfigPanel;
         private Button btnToggleDevPanel;
@@ -91,9 +130,11 @@ namespace CodexCliProfileManager
         private CodeEditorBox txtTomlPreview;
         private CheckBox chkJsonIncludeApiKey;
         private Label lblJsonFeedback;
+        private bool devJsonFeedbackIsError;
 
         private TextBox txtWorkDir;
         private TextBox txtCodexPath;
+        private ComboBox cmbTerminalHost;
         private TextBox txtLaunchArgs;
         private CheckBox chkNoAltScreen;
         private CheckBox chkUnixShell;
@@ -101,13 +142,18 @@ namespace CodexCliProfileManager
         private Button btnBrowseBash;
         private Label lblProfilePath;
         private Label lblStatus;
+        private Panel launchGuideCard;
+        private Label launchGuideLabel;
 
         private ListView lvProfiles;
+        private Button btnDirectLaunchProfile;
         private Button btnLoadProfile;
         private Button btnDuplicateProfile;
         private Button btnDeleteProfile;
         private Button btnRevealProfile;
         private Label lblProfilesHint;
+        private int profileSortColumn;
+        private bool profileSortDescending;
 
         private CheckBox chkSessionIsolation;
         private TextBox txtIsolationHome;
@@ -128,6 +174,9 @@ namespace CodexCliProfileManager
         private Button btnCopySessionId;
         private List<SessionSummary> loadedSessions = new List<SessionSummary>();
         private string loadedSessionsHome;
+        private int sessionSortColumn = 1;
+        private bool sessionSortDescending = true;
+        private int sessionRefreshGeneration;
 
         public MainForm()
         {
@@ -147,6 +196,7 @@ namespace CodexCliProfileManager
             RefreshModelChoices();
             UpdateEnabledState();
             UpdateIsolationState();
+            ApplyTheme(true);
         }
 
         // ---------- 初始化 ----------
@@ -182,182 +232,617 @@ namespace CodexCliProfileManager
         private void BuildUi()
         {
             SuspendLayout();
+            WinTheme.EnableDoubleBuffering(this);
+
             string version = AppVersion.Display;
             Text = String.IsNullOrWhiteSpace(version)
                 ? "Codex CLI 模型配置器"
                 : "Codex CLI 模型配置器 " + version;
             ApplyWindowIcon();
             StartPosition = FormStartPosition.CenterScreen;
-            MinimumSize = new Size(880, 660);
-            ClientSize = new Size(980, 740);
+            MinimumSize = new Size(900, 650);
+            ClientSize = new Size(1020, 756);
+            lastNormalWindowSize = Size;
             Font = new Font("Microsoft YaHei UI", 9F);
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            BackColor = Canvas;
-            ForeColor = Ink;
+            BackColor = currentPalette.Canvas;
+            ForeColor = currentPalette.Ink;
+            KeyPreview = true;
+            AllowDrop = true;
 
             var root = new TableLayoutPanel();
             root.Dock = DockStyle.Fill;
             root.RowCount = 5;
             root.ColumnCount = 1;
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 64F));
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Absolute, 3F));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58F));
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 34F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             Controls.Add(root);
 
-            var header = new TableLayoutPanel
+            // 单行定高居中顶栏（对齐 JMComic Downloader GUI v2.1.0 胶囊规格）
+            headerPanel = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, BackColor = Color.White,
-                Margin = Padding.Empty, Padding = new Padding(20, 9, 20, 9)
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 3,
+                RowCount = 1,
+                BackColor = currentPalette.Surface,
+                Margin = Padding.Empty,
+                Padding = new Padding(18, 10, 18, 10),
+                Tag = "surface"
             };
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 51F));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var terminalMark = new Label
+            headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            headerPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            headerTerminalMark = new Label
             {
-                Text = ">_", TextAlign = ContentAlignment.MiddleCenter, Anchor = AnchorStyles.Left,
-                Size = new Size(38, 36), BackColor = AccentSurface, ForeColor = Accent,
-                Font = new Font("Consolas", 13F, FontStyle.Bold), Margin = Padding.Empty
+                Text = ">_",
+                TextAlign = ContentAlignment.MiddleCenter,
+                Anchor = AnchorStyles.Left,
+                Size = new Size(38, 34),
+                BackColor = currentPalette.AccentSurface,
+                ForeColor = currentPalette.Accent,
+                Font = WinTheme.CreateCodeFont(12.5F),
+                Margin = new Padding(0, 0, 12, 0),
+                Tag = "keep-color"
             };
-            var title = new Label
+
+            var headerLeftFlow = new FlowLayoutPanel
             {
-                Text = "Codex CLI 模型配置器", TextAlign = ContentAlignment.MiddleLeft,
-                Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold), Dock = DockStyle.Fill
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight,
+                Anchor = AnchorStyles.Left,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
             };
-            var headerRight = new FlowLayoutPanel
+
+            headerTitleLabel = new Label
+            {
+                Text = "Codex CLI 模型配置器",
+                AutoSize = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold),
+                Margin = new Padding(0, 2, 10, 0),
+                Tag = "ink"
+            };
+
+            pillVersion = new RoundedPillButton(
+                String.IsNullOrWhiteSpace(version) ? "v" + AppVersion.Semantic : version,
+                currentPalette.AccentSurface, currentPalette.Accent, false);
+            pillVersion.Height = 27;
+            pillVersion.Margin = new Padding(0, 4, 8, 0);
+            pillVersion.FitContentWidth(11, 62);
+
+            pillCheckUpdates = new RoundedPillButton("检查更新",
+                currentPalette.NeutralSurface, currentPalette.Muted, true, currentPalette.Divider);
+            pillCheckUpdates.Height = 27;
+            pillCheckUpdates.Margin = new Padding(0, 4, 8, 0);
+            pillCheckUpdates.FitContentWidth(12, 78);
+            pillCheckUpdates.Click += delegate { CheckForUpdatesManuallyAsync(); };
+
+            btnUpdateAvailable = new RoundedPillButton("可更新",
+                currentPalette.SuccessSurface, currentPalette.SuccessInk, true, currentPalette.SuccessInk);
+            btnUpdateAvailable.Height = 27;
+            btnUpdateAvailable.Margin = new Padding(0, 4, 8, 0);
+            btnUpdateAvailable.Visible = false;
+            btnUpdateAvailable.Click += delegate { PromptAndInstallUpdate(); };
+
+            headerLeftFlow.Controls.Add(headerTitleLabel);
+            headerLeftFlow.Controls.Add(pillVersion);
+            headerLeftFlow.Controls.Add(pillCheckUpdates);
+            headerLeftFlow.Controls.Add(btnUpdateAvailable);
+
+            // 右侧三段式主题胶囊切换（自动 / 浅色 / 深色）
+            themeSegmentHost = new FlowLayoutPanel
             {
                 AutoSize = true,
                 WrapContents = false,
                 FlowDirection = FlowDirection.LeftToRight,
                 Anchor = AnchorStyles.Right,
-                BackColor = Color.White,
+                BackColor = Color.Transparent,
                 Margin = Padding.Empty,
-                Padding = new Padding(0, 6, 0, 0)
+                Padding = new Padding(0, 4, 0, 0)
             };
-            btnUpdateAvailable = new RoundedPillButton("可更新", Accent, Color.White);
-            btnUpdateAvailable.Margin = new Padding(0, 2, 8, 0);
-            btnUpdateAvailable.Visible = false;
-            btnUpdateAvailable.Click += delegate { PromptAndInstallUpdateAsync(); };
 
-            btnCheckUpdates = MakeButton("检查更新", NeutralSurface, Muted, 78);
-            btnCheckUpdates.Height = 26;
-            btnCheckUpdates.Margin = new Padding(0, 2, 10, 0);
-            btnCheckUpdates.Click += delegate { CheckForUpdatesManuallyAsync(); };
+            pillThemeAuto = MakeThemePill("自动", AppThemeMode.Auto);
+            pillThemeLight = MakeThemePill("浅色", AppThemeMode.Light);
+            pillThemeDark = MakeThemePill("深色", AppThemeMode.Dark);
+            themeSegmentHost.Controls.Add(pillThemeAuto);
+            themeSegmentHost.Controls.Add(pillThemeLight);
+            themeSegmentHost.Controls.Add(pillThemeDark);
 
-            var versionLabel = new Label
-            {
-                Text = version, ForeColor = Muted, AutoSize = true,
-                Margin = new Padding(0, 6, 4, 0)
-            };
             var headerTips = new ToolTip();
-            headerTips.SetToolTip(btnUpdateAvailable, "发现新版本，点击查看更新说明并后台更新");
-            headerTips.SetToolTip(btnCheckUpdates, "从 GitHub Releases 检查是否有新版本");
+            headerTips.SetToolTip(btnUpdateAvailable, "发现新版本，点击查看更新说明并一键后台升级");
+            headerTips.SetToolTip(pillCheckUpdates, "检查 GitHub Releases 最新正式版本（零配额快速预检）");
+            headerTips.SetToolTip(pillThemeAuto, "自动跟随 Windows 11 系统浅色/深色模式");
 
-            headerRight.Controls.Add(btnUpdateAvailable);
-            headerRight.Controls.Add(btnCheckUpdates);
-            headerRight.Controls.Add(versionLabel);
+            headerPanel.Controls.Add(headerTerminalMark, 0, 0);
+            headerPanel.Controls.Add(headerLeftFlow, 1, 0);
+            headerPanel.Controls.Add(themeSegmentHost, 2, 0);
+            root.Controls.Add(headerPanel, 0, 0);
 
-            header.Controls.Add(terminalMark, 0, 0);
-            header.Controls.Add(title, 1, 0);
-            header.Controls.Add(headerRight, 2, 0);
-            root.Controls.Add(header, 0, 0);
-
-            busyBar = new BusyIndicatorBar(AccentSurface, Accent, DividerColor);
+            busyBar = new BusyIndicatorBar(currentPalette.AccentSurface, currentPalette.Accent, currentPalette.Divider);
             root.Controls.Add(busyBar, 0, 1);
 
-            var tabs = new TabControl();
-            tabs.Dock = DockStyle.Fill;
-            tabs.Margin = new Padding(16, 10, 16, 8);
-            tabs.DrawMode = TabDrawMode.OwnerDrawFixed;
-            tabs.Padding = new Point(20, 8);
-            tabs.DrawItem += DrawNavigationTab;
-            tabs.TabPages.Add(BuildMainModelTab());
-            tabs.TabPages.Add(BuildLaunchTab());
-            TabPage profilesTab = BuildProfilesTab();
-            tabs.TabPages.Add(profilesTab);
-            TabPage sessionsTab = BuildSessionsTab();
-            tabs.TabPages.Add(sessionsTab);
-            tabs.SelectedIndexChanged += delegate
-            {
-                tabs.Invalidate();
-                if (tabs.SelectedTab == profilesTab) RefreshProfiles();
-                else if (tabs.SelectedTab == sessionsTab) RefreshSessions();
-            };
-            root.Controls.Add(tabs, 0, 2);
+            navTabs = new ThemedTabControl();
+            navTabs.Dock = DockStyle.Fill;
+            navTabs.Margin = new Padding(16, 10, 16, 8);
+            navTabs.DrawMode = TabDrawMode.OwnerDrawFixed;
+            navTabs.Padding = new Point(20, 8);
+            navTabs.DrawItem += DrawNavigationTab;
 
-            var toolbar = new TableLayoutPanel
+            mainModelTabPage = BuildMainModelTab();
+            launchTabPage = BuildLaunchTab();
+            profilesTabPage = BuildProfilesTab();
+            sessionsTabPage = BuildSessionsTab();
+
+            navTabs.TabPages.Add(mainModelTabPage);
+            navTabs.TabPages.Add(launchTabPage);
+            navTabs.TabPages.Add(profilesTabPage);
+            navTabs.TabPages.Add(sessionsTabPage);
+            navTabs.SelectedIndexChanged += delegate
             {
-                Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, BackColor = Color.White,
-                Margin = new Padding(0, 1, 0, 0), Padding = new Padding(10, 10, 16, 6)
+                navTabs.Invalidate();
+                if (navTabs.SelectedTab == profilesTabPage) RefreshProfiles();
+                else if (navTabs.SelectedTab == sessionsTabPage) RefreshSessionsAsync();
             };
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 286F));
-            var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = Padding.Empty };
+            root.Controls.Add(navTabs, 0, 2);
+
+            // 底部工具栏：全部采用 AutoSize 列与自适应按钮宽度，彻底消除 125% / 150% / 200% 高 DPI 下的裁切问题
+            toolbarPanel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = currentPalette.Surface,
+                Margin = new Padding(0, 1, 0, 0),
+                Padding = new Padding(12, 8, 16, 8),
+                Tag = "surface"
+            };
+            toolbarPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            toolbarPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            var tools = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                WrapContents = false,
+                Margin = Padding.Empty,
+                BackColor = Color.Transparent
+            };
             var actions = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft,
-                WrapContents = false, Margin = Padding.Empty
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                FlowDirection = FlowDirection.RightToLeft,
+                WrapContents = false,
+                Margin = Padding.Empty,
+                BackColor = Color.Transparent
             };
-            btnLaunch = MakeButton("保存并启动 CLI", Accent, Color.White, 154, "\uE768");
-            btnSave = MakeButton("保存配置", AccentSurface, Accent, 114, "\uE74E");
-            btnValidate = MakeButton("测试主模型", NeutralSurface, Ink, 120, "\uE73E");
-            btnFetchModels = MakeButton("获取模型列表", NeutralSurface, Ink, 132, "\uE72C");
-            btnOpen = MakeButton("打开配置位置", NeutralSurface, Ink, 136, "\uE838");
+
+            btnLaunch = MakeThemedButton("保存并启动 CLI", ButtonRole.Primary, 152, 36, "\uE768");
+            btnSave = MakeThemedButton("保存配置", ButtonRole.SoftAccent, 112, 36, "\uE74E");
+            btnValidate = MakeThemedButton("测试主模型", ButtonRole.Neutral, 118, 36, "\uE73E");
+            btnFetchModels = MakeThemedButton("获取模型列表", ButtonRole.Neutral, 130, 36, "\uE72C");
+            btnOpen = MakeThemedButton("打开配置位置", ButtonRole.Neutral, 132, 36, "\uE838");
+
             btnLaunch.Click += delegate { SaveAndLaunch(); };
             btnSave.Click += delegate { SaveProfile(true); };
             btnValidate.Click += delegate { ValidateProfileAsync(); };
             btnFetchModels.Click += delegate { FetchProviderModelsAsync(); };
             btnOpen.Click += delegate { OpenProfileLocation(); };
+
+            var toolbarTips = new ToolTip();
+            toolbarTips.SetToolTip(btnLaunch, "保存当前 Profile 并启动 Codex CLI（快捷键 Ctrl + Enter）");
+            toolbarTips.SetToolTip(btnSave, "保存当前 Profile 配置（快捷键 Ctrl + S）");
+
             actions.Controls.Add(btnLaunch);
             actions.Controls.Add(btnSave);
             tools.Controls.Add(btnValidate);
             tools.Controls.Add(btnFetchModels);
             tools.Controls.Add(btnOpen);
-            toolbar.Controls.Add(tools, 0, 0);
-            toolbar.Controls.Add(actions, 1, 0);
-            root.Controls.Add(toolbar, 0, 3);
+            toolbarPanel.Controls.Add(tools, 0, 0);
+            toolbarPanel.Controls.Add(actions, 1, 0);
+            root.Controls.Add(toolbarPanel, 0, 3);
 
-            var statusBar = new TableLayoutPanel
+            statusBarPanel = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1,
-                BackColor = NeutralSurface, Margin = Padding.Empty, Padding = new Padding(18, 3, 14, 3)
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                MinimumSize = new Size(0, 34),
+                ColumnCount = 2,
+                RowCount = 1,
+                BackColor = currentPalette.NeutralSurface,
+                Margin = Padding.Empty,
+                Padding = new Padding(18, 4, 14, 4),
+                Tag = "neutral-surface"
             };
-            statusBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            statusBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            statusBarPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            statusBarPanel.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             lblStatus = new Label();
             lblStatus.Dock = DockStyle.Fill;
             lblStatus.TextAlign = ContentAlignment.MiddleLeft;
             lblStatus.Margin = Padding.Empty;
             lblStatus.BackColor = Color.Transparent;
-            lblStatus.ForeColor = Muted;
+            lblStatus.ForeColor = currentPalette.Muted;
             lblStatus.AutoEllipsis = true;
-            lblStatus.Text = "就绪";
+            lblStatus.Text = "就绪  ·  Ctrl+Enter 保存并启动 · 支持拖入项目文件夹或 JSON/TOML 配置";
+            lblStatus.Tag = "status";
 
-            btnCancelTask = MakeButton("取消", WarningSurface, WarningInk, 68);
-            btnCancelTask.Height = 26;
+            btnCancelTask = MakeThemedButton("取消", ButtonRole.Warning, 68, 26);
             btnCancelTask.Margin = new Padding(8, 1, 0, 1);
             btnCancelTask.Visible = false;
             btnCancelTask.Click += delegate { CancelActiveBackgroundTask(); };
 
-            statusBar.Controls.Add(lblStatus, 0, 0);
-            statusBar.Controls.Add(btnCancelTask, 1, 0);
-            root.Controls.Add(statusBar, 0, 4);
+            statusBarPanel.Controls.Add(lblStatus, 0, 0);
+            statusBarPanel.Controls.Add(btnCancelTask, 1, 0);
+            root.Controls.Add(statusBarPanel, 0, 4);
 
             elapsedTimer = new System.Windows.Forms.Timer();
             elapsedTimer.Interval = 100;
             elapsedTimer.Tick += delegate { RefreshActiveTaskStatusText(); };
 
-            Shown += delegate { CheckForUpdatesOnStartupAsync(); };
+            // 监听系统深浅色切换与「已是最新」胶囊自动复位
+            systemMonitorTimer = new System.Windows.Forms.Timer();
+            systemMonitorTimer.Interval = 1000;
+            systemMonitorTimer.Tick += delegate
+            {
+                if (IsDisposed) return;
+                if (themeMode == AppThemeMode.Auto)
+                {
+                    bool sysDark = WinTheme.DetectSystemDarkMode();
+                    if (sysDark != appliedDarkMode)
+                        ApplyTheme(false);
+                }
+                if (upToDateBadgeUntilUtc != DateTime.MinValue && DateTime.UtcNow >= upToDateBadgeUntilUtc)
+                {
+                    upToDateBadgeUntilUtc = DateTime.MinValue;
+                    SyncHeaderUpdatePills();
+                }
+            };
+            systemMonitorTimer.Start();
+
+            Resize += delegate
+            {
+                if (WindowState == FormWindowState.Normal && Width >= MinimumSize.Width && Height >= MinimumSize.Height)
+                    lastNormalWindowSize = Size;
+            };
+
+            KeyDown += OnFormKeyDown;
+            DragEnter += OnFormDragEnter;
+            DragDrop += OnFormDragDrop;
+
+            Shown += delegate
+            {
+                ApplyTheme(true);
+                CheckForUpdatesOnStartupAsync();
+            };
             FormClosing += delegate
             {
                 CancelActiveBackgroundTask();
                 if (elapsedTimer != null) elapsedTimer.Stop();
+                if (systemMonitorTimer != null) systemMonitorTimer.Stop();
+                SaveSettings();
             };
 
             ResumeLayout(true);
+        }
+
+        private RoundedPillButton MakeThemePill(string text, AppThemeMode targetMode)
+        {
+            var pill = new RoundedPillButton(text, currentPalette.NeutralSurface, currentPalette.Muted, true);
+            pill.Height = 26;
+            pill.Width = 52;
+            pill.Margin = new Padding(4, 0, 0, 0);
+            pill.Click += delegate
+            {
+                if (themeMode == targetMode) return;
+                themeMode = targetMode;
+                ApplyTheme(true);
+                SaveSettings();
+            };
+            return pill;
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            WinTheme.ApplyWindowFrameDarkMode(Handle, currentPalette.IsDark);
+        }
+
+        // ---------- 主题引擎 ----------
+
+        private void ApplyTheme(bool force)
+        {
+            bool dark = WinTheme.ResolveEffectiveDark(themeMode);
+            if (!force && dark == appliedDarkMode) return;
+            appliedDarkMode = dark;
+            currentPalette = ThemePalette.For(dark);
+
+            if (IsHandleCreated)
+                WinTheme.ApplyWindowFrameDarkMode(Handle, dark);
+
+            SuspendLayout();
+            try
+            {
+                BackColor = currentPalette.Canvas;
+                ForeColor = currentPalette.Ink;
+
+                if (headerTerminalMark != null)
+                {
+                    headerTerminalMark.BackColor = currentPalette.AccentSurface;
+                    headerTerminalMark.ForeColor = currentPalette.Accent;
+                }
+                if (pillVersion != null)
+                {
+                    pillVersion.SetColors(currentPalette.AccentSurface, currentPalette.Accent, Color.Empty);
+                }
+                SyncThemeSegmentPills();
+                SyncHeaderUpdatePills();
+
+                if (busyBar != null) busyBar.ApplyTheme(currentPalette);
+                if (navTabs != null) navTabs.ApplyPalette(currentPalette);
+                if (txtModelJson != null) txtModelJson.ApplyTheme(currentPalette);
+                if (txtTomlPreview != null) txtTomlPreview.ApplyTheme(currentPalette);
+
+                ApplyThemeRecursive(this);
+                SyncPermissionsPanelColors();
+                SyncDeveloperTabButtonColors();
+                SyncJsonFeedbackColor();
+            }
+            finally
+            {
+                ResumeLayout(true);
+                Invalidate(true);
+            }
+        }
+
+        private void SyncThemeSegmentPills()
+        {
+            StyleSingleThemePill(pillThemeAuto, themeMode == AppThemeMode.Auto);
+            StyleSingleThemePill(pillThemeLight, themeMode == AppThemeMode.Light);
+            StyleSingleThemePill(pillThemeDark, themeMode == AppThemeMode.Dark);
+        }
+
+        private void StyleSingleThemePill(RoundedPillButton pill, bool selected)
+        {
+            if (pill == null) return;
+            if (selected)
+                pill.SetColors(currentPalette.Accent, Color.White, Color.Empty);
+            else
+                pill.SetColors(currentPalette.NeutralSurface, currentPalette.Muted, currentPalette.Divider);
+        }
+
+        private void ApplyThemeRecursive(Control parent)
+        {
+            if (parent == null) return;
+            foreach (Control child in parent.Controls)
+            {
+                if (child is CodeEditorBox || child is RoundedPillButton || child is BusyIndicatorBar)
+                    continue;
+
+                string tagStr = child.Tag as string ?? "";
+                if (tagStr == "keep-color") continue;
+
+                var btnMeta = child.Tag as ButtonRoleMeta;
+                var button = child as Button;
+                if (button != null && btnMeta != null)
+                {
+                    ApplyButtonTheme(button, btnMeta);
+                    continue;
+                }
+
+                var tabPage = child as TabPage;
+                if (tabPage != null)
+                {
+                    tabPage.BackColor = currentPalette.Surface;
+                    tabPage.ForeColor = currentPalette.Ink;
+                }
+                else if (child is TextBox)
+                {
+                    var tb = (TextBox)child;
+                    tb.BackColor = tb.ReadOnly ? currentPalette.InputReadOnlyBack : currentPalette.InputBack;
+                    tb.ForeColor = currentPalette.Ink;
+                }
+                else if (child is ComboBox)
+                {
+                    var cb = (ComboBox)child;
+                    cb.BackColor = currentPalette.InputBack;
+                    cb.ForeColor = currentPalette.Ink;
+                    cb.FlatStyle = currentPalette.IsDark ? FlatStyle.Flat : FlatStyle.Standard;
+                }
+                else if (child is ListView)
+                {
+                    var lv = (ListView)child;
+                    lv.BackColor = currentPalette.InputBack;
+                    lv.ForeColor = currentPalette.Ink;
+                }
+                else if (child is CheckBox)
+                {
+                    child.ForeColor = tagStr.Contains("muted") ? currentPalette.Muted : currentPalette.Ink;
+                }
+                else if (child is Label)
+                {
+                    if (tagStr == "section")
+                        child.ForeColor = currentPalette.Accent;
+                    else if (tagStr == "status")
+                        child.ForeColor = busyOperation ? currentPalette.Accent : currentPalette.Muted;
+                    else if (tagStr.Contains("muted"))
+                        child.ForeColor = currentPalette.Muted;
+                    else if (!tagStr.Contains("custom-fore"))
+                        child.ForeColor = currentPalette.Ink;
+                }
+                else if (child is Panel || child is TableLayoutPanel || child is FlowLayoutPanel)
+                {
+                    if (tagStr == "surface")
+                        child.BackColor = currentPalette.Surface;
+                    else if (tagStr == "canvas")
+                        child.BackColor = currentPalette.Canvas;
+                    else if (tagStr == "neutral-surface")
+                        child.BackColor = currentPalette.NeutralSurface;
+                    else if (tagStr == "accent-card")
+                        child.BackColor = currentPalette.AccentSurface;
+                }
+
+                if (child.HasChildren)
+                    ApplyThemeRecursive(child);
+            }
+        }
+
+        private void ApplyButtonTheme(Button button, ButtonRoleMeta meta)
+        {
+            Color back;
+            Color fore;
+            switch (meta.Role)
+            {
+                case ButtonRole.Primary:
+                    back = currentPalette.Accent;
+                    fore = Color.White;
+                    break;
+                case ButtonRole.SoftAccent:
+                    back = currentPalette.AccentSurface;
+                    fore = currentPalette.Accent;
+                    break;
+                case ButtonRole.Warning:
+                    back = currentPalette.NeutralSurface;
+                    fore = currentPalette.WarningInk;
+                    break;
+                case ButtonRole.SurfaceNeutral:
+                    back = currentPalette.Surface;
+                    fore = currentPalette.Ink;
+                    break;
+                default:
+                    back = currentPalette.NeutralSurface;
+                    fore = currentPalette.Ink;
+                    break;
+            }
+
+            if (!button.Enabled)
+            {
+                button.BackColor = currentPalette.DisabledSurface;
+                button.ForeColor = currentPalette.DisabledInk;
+                button.Cursor = Cursors.Default;
+            }
+            else
+            {
+                button.BackColor = back;
+                button.ForeColor = fore;
+                button.Cursor = Cursors.Hand;
+            }
+            button.FlatAppearance.BorderSize = currentPalette.IsDark && meta.Role == ButtonRole.SurfaceNeutral ? 1 : 0;
+            button.FlatAppearance.BorderColor = currentPalette.Divider;
+            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, currentPalette.IsDark ? 0.14F : 0.22F);
+            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(back, 0.06F);
+
+            if (!String.IsNullOrEmpty(meta.Glyph))
+                ApplyButtonIcon(button, meta.Glyph, button.ForeColor);
+        }
+
+        // ---------- 快捷键与拖拽导入 ----------
+
+        private void OnFormKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Control && e.KeyCode == Keys.S && !e.Shift && !e.Alt)
+            {
+                if (!busyOperation) SaveProfile(true);
+                e.SuppressKeyPress = true;
+                e.Handled = true;
+            }
+            else if (e.Control && e.KeyCode == Keys.Return && !e.Shift && !e.Alt)
+            {
+                if (!busyOperation) SaveAndLaunch();
+                e.SuppressKeyPress = true;
+                e.Handled = true;
+            }
+            else if (e.Control && e.KeyCode == Keys.F && !e.Shift && !e.Alt)
+            {
+                if (navTabs != null && navTabs.SelectedTab == sessionsTabPage && txtSessionFilter != null)
+                {
+                    txtSessionFilter.Focus();
+                    txtSessionFilter.SelectAll();
+                }
+                else
+                {
+                    OpenModelSearchDialog();
+                }
+                e.SuppressKeyPress = true;
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.F5 && !e.Control && !e.Alt && !e.Shift)
+            {
+                if (navTabs != null)
+                {
+                    if (navTabs.SelectedTab == profilesTabPage) RefreshProfiles();
+                    else if (navTabs.SelectedTab == sessionsTabPage) RefreshSessionsAsync();
+                    else RefreshTomlPreview();
+                }
+                e.Handled = true;
+            }
+        }
+
+        private void OnFormDragEnter(object sender, DragEventArgs e)
+        {
+            if (!busyOperation && e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                e.Effect = DragDropEffects.Copy;
+            else
+                e.Effect = DragDropEffects.None;
+        }
+
+        private void OnFormDragDrop(object sender, DragEventArgs e)
+        {
+            if (busyOperation || e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop))
+                return;
+            string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (dropped == null || dropped.Length == 0) return;
+
+            foreach (string rawPath in dropped)
+            {
+                if (String.IsNullOrWhiteSpace(rawPath)) continue;
+                string path = rawPath.Trim();
+
+                if (Directory.Exists(path))
+                {
+                    txtWorkDir.Text = path;
+                    SaveSettings();
+                    lblStatus.Text = "已通过拖拽更新 CLI 工作目录：" + path;
+                    continue;
+                }
+
+                if (!File.Exists(path)) continue;
+                string fileName = Path.GetFileName(path);
+                string ext = Path.GetExtension(path).ToLowerInvariant();
+
+                if (String.Equals(fileName, "bash.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    txtBashPath.Text = path;
+                    chkUnixShell.Checked = true;
+                    UpdateUnixShellEnabledState();
+                    lblStatus.Text = "已通过拖拽设置 Git Bash 路径：" + path;
+                }
+                else if (String.Equals(fileName, "codex.exe", StringComparison.OrdinalIgnoreCase) ||
+                         String.Equals(fileName, "codex.cmd", StringComparison.OrdinalIgnoreCase))
+                {
+                    txtCodexPath.Text = path;
+                    lblStatus.Text = "已通过拖拽设置 Codex CLI 可执行文件：" + path;
+                }
+                else if (ext == ".json")
+                {
+                    ImportDeveloperJsonFromPath(path);
+                }
+                else if (ext == ".toml")
+                {
+                    ImportManagedTomlFromPath(path);
+                }
+            }
         }
 
         private void ApplyWindowIcon()
@@ -402,9 +887,10 @@ namespace CodexCliProfileManager
                 btnCancelTask.Text = "取消";
                 btnCancelTask.Visible = true;
             }
-            if (lblStatus != null) lblStatus.ForeColor = Accent;
+            if (lblStatus != null) lblStatus.ForeColor = currentPalette.Accent;
             UpdateToolbarBusyState();
             UpdateSessionActionButtons();
+            UpdateProfileActionButtons();
             RefreshActiveTaskStatusText();
             if (elapsedTimer != null) elapsedTimer.Start();
             return activeTaskCts.Token;
@@ -474,9 +960,11 @@ namespace CodexCliProfileManager
             busyOperation = false;
             if (busyBar != null && !busyBar.IsDisposed) busyBar.Active = false;
             if (btnCancelTask != null && !btnCancelTask.IsDisposed) btnCancelTask.Visible = false;
-            if (lblStatus != null && !lblStatus.IsDisposed) lblStatus.ForeColor = Muted;
+            if (lblStatus != null && !lblStatus.IsDisposed) lblStatus.ForeColor = currentPalette.Muted;
             UpdateToolbarBusyState();
             UpdateSessionActionButtons();
+            UpdateProfileActionButtons();
+            SyncHeaderUpdatePills();
             return elapsed;
         }
 
@@ -488,7 +976,7 @@ namespace CodexCliProfileManager
             if (btnValidate != null) btnValidate.Enabled = ready;
             if (btnFetchModels != null) btnFetchModels.Enabled = ready;
             if (btnOpen != null) btnOpen.Enabled = ready;
-            if (btnCheckUpdates != null) btnCheckUpdates.Enabled = ready;
+            if (pillCheckUpdates != null) pillCheckUpdates.Enabled = ready;
             if (btnUpdateAvailable != null) btnUpdateAvailable.Enabled = ready;
         }
 
@@ -502,30 +990,38 @@ namespace CodexCliProfileManager
         private AppSettings CaptureSettings()
         {
             var settings = new AppSettings();
-            settings.Profile = txtProfile.Text;
+            settings.Profile = (txtProfile.Text ?? "").Trim();
             settings.ProviderModeIndex = cmbProviderMode.SelectedIndex;
-            settings.ProviderId = txtProviderId.Text;
-            settings.ProviderName = txtProviderName.Text;
-            settings.Model = cmbModel.Text.Trim();
-            settings.BaseUrl = txtBaseUrl.Text;
-            settings.MainKeyEnv = txtMainKeyEnv.Text;
-            settings.MainApiKey = txtMainApiKey.Text;
+            settings.ProviderId = (txtProviderId.Text ?? "").Trim();
+            settings.ProviderName = (txtProviderName.Text ?? "").Trim();
+            settings.Model = (cmbModel.Text ?? "").Trim();
+            settings.BaseUrl = AppSettings.CleanBaseUrl(txtBaseUrl.Text);
+            settings.MainKeyEnv = (txtMainKeyEnv.Text ?? "").Trim();
+            settings.MainApiKey = AppSettings.CleanApiKey(txtMainApiKey.Text);
             settings.Reasoning = SelectedValue(cmbReasoning);
             settings.ServiceTier = SelectedValue(cmbServiceTier);
             settings.SupportsWebSockets = chkSupportsWebSockets.Checked;
-            settings.WorkDir = txtWorkDir.Text;
-            settings.CodexPath = txtCodexPath.Text;
-            settings.LaunchArgs = txtLaunchArgs.Text;
+            settings.WorkDir = (txtWorkDir.Text ?? "").Trim();
+            settings.CodexPath = (txtCodexPath.Text ?? "").Trim();
+            settings.TerminalHost = SelectedTerminalHost();
+            settings.LaunchArgs = txtLaunchArgs.Text ?? "";
             settings.LaunchPermissions = SelectedLaunchPermissions();
             settings.NoAltScreen = chkNoAltScreen.Checked;
             settings.UnixShellEnabled = chkUnixShell.Checked;
-            settings.BashPath = txtBashPath.Text;
+            settings.BashPath = (txtBashPath.Text ?? "").Trim();
             settings.SessionIsolationEnabled = chkSessionIsolation.Checked;
-            settings.SessionIsolationHome = txtIsolationHome.Text.Trim();
+            settings.SessionIsolationHome = (txtIsolationHome.Text ?? "").Trim();
             var preset = cmbSavedProvider == null
                 ? null : cmbSavedProvider.SelectedItem as ProviderPreset;
             settings.SelectedProviderId = preset == null ? "" : preset.ProviderId;
             settings.SelectedModel = preset == null ? "" : preset.Model;
+
+            settings.ThemeMode = themeMode;
+            Size saveSize = WindowState == FormWindowState.Normal ? Size : lastNormalWindowSize;
+            settings.WindowWidth = saveSize.Width;
+            settings.WindowHeight = saveSize.Height;
+            settings.DevPanelExpanded = devConfigPanel != null && devConfigPanel.Visible;
+            settings.SkippedUpdateVersion = skippedUpdateVersion ?? "";
             return settings;
         }
 
@@ -546,6 +1042,7 @@ namespace CodexCliProfileManager
             if (!String.IsNullOrWhiteSpace(settings.WorkDir))
                 txtWorkDir.Text = settings.WorkDir;
             txtCodexPath.Text = settings.CodexPath;
+            SelectTerminalHost(settings.TerminalHost);
             txtLaunchArgs.Text = settings.LaunchArgs;
             cmbLaunchPermissions.SelectedItem = settings.LaunchPermissions;
             chkNoAltScreen.Checked = settings.NoAltScreen;
@@ -555,6 +1052,27 @@ namespace CodexCliProfileManager
             txtIsolationHome.Text = settings.SessionIsolationHome ?? "";
             chkSessionIsolation.Checked = settings.SessionIsolationEnabled;
             UpdateIsolationState();
+
+            themeMode = settings.ThemeMode;
+            skippedUpdateVersion = settings.SkippedUpdateVersion ?? "";
+
+            if (settings.WindowWidth >= MinimumSize.Width && settings.WindowHeight >= MinimumSize.Height)
+            {
+                Rectangle working = Screen.FromControl(this).WorkingArea;
+                int clampedW = Math.Min(settings.WindowWidth, Math.Max(MinimumSize.Width, working.Width - 24));
+                int clampedH = Math.Min(settings.WindowHeight, Math.Max(MinimumSize.Height, working.Height - 24));
+                Size = new Size(clampedW, clampedH);
+                lastNormalWindowSize = Size;
+            }
+
+            if (devConfigPanel != null && btnToggleDevPanel != null && settings.DevPanelExpanded != devConfigPanel.Visible)
+            {
+                devConfigPanel.Visible = settings.DevPanelExpanded;
+                btnToggleDevPanel.Text = devConfigPanel.Visible
+                    ? "▾ 收起开发者 JSON 配置与 TOML 预览"
+                    : "▸ 高级：开发者 JSON 配置与 TOML 预览";
+            }
+
             SyncDeveloperPanelFromForm(true);
         }
 
@@ -575,14 +1093,14 @@ namespace CodexCliProfileManager
                 ValidateProviderFields();
 
                 string providerId = txtProviderId.Text.Trim();
-                string baseUrl = txtBaseUrl.Text.Trim();
+                string baseUrl = AppSettings.CleanBaseUrl(txtBaseUrl.Text);
                 string keyEnv = txtMainKeyEnv.Text.Trim();
-                string apiKey = txtMainApiKey.Text;
+                string apiKey = AppSettings.CleanApiKey(txtMainApiKey.Text);
                 if (String.IsNullOrWhiteSpace(apiKey))
                 {
                     if (String.IsNullOrWhiteSpace(keyEnv))
                         throw new InvalidOperationException("没有可用的 API Key。");
-                    apiKey = Environment.GetEnvironmentVariable(keyEnv);
+                    apiKey = AppSettings.CleanApiKey(Environment.GetEnvironmentVariable(keyEnv));
                     if (String.IsNullOrWhiteSpace(apiKey))
                         throw new InvalidOperationException(
                             "环境变量 " + keyEnv + " 不存在或为空；请直接填写 API Key 后重试。");
@@ -601,10 +1119,18 @@ namespace CodexCliProfileManager
                 providerStore.SaveFetched(providerId, baseUrl, models);
                 RefreshModelChoices();
                 lblStatus.Text = "已获取 " + models.Count + " 个模型（" + providerId + "，耗时 " +
-                    FormatElapsed(elapsed) + "）。" +
+                    FormatElapsed(elapsed) + "）" +
+                    (models.Count >= 20 ? "，可点击主模型右侧「搜索…」快速过滤。" : "。") +
                     (providerStore.LastExportError == null ? "" : " CLI 模型目录导出失败：" + providerStore.LastExportError);
-                cmbModel.Focus();
-                cmbModel.DroppedDown = true;
+                if (models.Count >= 35)
+                {
+                    OpenModelSearchDialog();
+                }
+                else
+                {
+                    cmbModel.Focus();
+                    cmbModel.DroppedDown = true;
+                }
             }
             catch (OperationCanceledException)
             {
@@ -627,17 +1153,45 @@ namespace CodexCliProfileManager
 
         // ---------- 保存 / 测试 / 启动 ----------
 
+        private bool ConfirmPendingDeveloperJsonBeforeSave()
+        {
+            if (devConfigPanel == null || !devConfigPanel.Visible || !jsonEditorDirty)
+                return true;
+
+            DialogResult answer = MessageBox.Show(this,
+                "开发者 JSON 面板中有尚未应用到主模型表单的改动。\r\n\r\n" +
+                "• 点击「是」：先应用 JSON 改动再继续保存\r\n" +
+                "• 点击「否」：忽略未应用的 JSON 改动，按当前表单保存\r\n" +
+                "• 点击「取消」：返回继续编辑",
+                "未应用的 JSON 改动",
+                MessageBoxButtons.YesNoCancel,
+                MessageBoxIcon.Question);
+            if (answer == DialogResult.Cancel) return false;
+            if (answer == DialogResult.Yes)
+            {
+                ApplyDeveloperJsonToForm();
+                if (jsonEditorDirty) return false; // JSON 存在语法/校验错误未通过应用
+            }
+            return true;
+        }
+
         private bool SaveProfile(bool showSuccess)
         {
+            if (!ConfirmPendingDeveloperJsonBeforeSave()) return false;
             try
             {
+                // 自动回写清洗后的 URL / Key（去掉粘贴误带的换行与 Bearer 前缀）
+                string cleanedUrl = AppSettings.CleanBaseUrl(txtBaseUrl.Text);
+                if (txtBaseUrl.Text != cleanedUrl) txtBaseUrl.Text = cleanedUrl;
+                string cleanedKey = AppSettings.CleanApiKey(txtMainApiKey.Text);
+                if (txtMainApiKey.Text != cleanedKey) txtMainApiKey.Text = cleanedKey;
+
                 AppSettings settings = CaptureSettings();
                 ValidateInputs(settings);
                 CodexModelCatalog.Validate(settings);
                 string home = CurrentHome();
                 Directory.CreateDirectory(home);
                 string path = GetProfilePath(true);
-                // 两个 home 的全局 config.toml 都不允许被本程序写入。
                 if (CodexHomes.SamePath(path, Path.Combine(codexHome, "config.toml")) ||
                     CodexHomes.SamePath(path, Path.Combine(home, "config.toml")))
                     throw new InvalidOperationException("拒绝写入全局 config.toml。");
@@ -666,9 +1220,9 @@ namespace CodexCliProfileManager
                         CodexModelCatalog.GetSpeedCatalogFileName(settings.Model, speed));
                     Directory.CreateDirectory(Path.GetDirectoryName(apiCatalogPath));
                     if (!File.Exists(apiCatalogPath) || File.ReadAllText(apiCatalogPath, Encoding.UTF8) != catalog)
-                        AtomicFile.WriteAllText(apiCatalogPath, catalog);
+                        AtomicFile.WriteAllText(apiCatalogPath, catalog, false);
                 }
-                AtomicFile.WriteAllText(path, TomlGenerator.Build(settings, apiCatalogPath));
+                AtomicFile.WriteAllText(path, TomlGenerator.Build(settings, apiCatalogPath), true);
                 SettingsStore.Save(settingsPath, settings);
                 lblStatus.Text = "已保存 CLI Profile：" + path;
                 if (showSuccess)
@@ -745,7 +1299,7 @@ namespace CodexCliProfileManager
                 AppSettings settings = CaptureSettings();
                 CodexLauncher.Launch(settings, modelCatalogPath);
                 lblStatus.Text = "已启动 Codex CLI（Profile：" + settings.Profile.Trim() +
-                    (settings.ChatCompletionsMode ? "，Chat 本地桥接" : "") +
+                    (settings.ChatCompletionsMode ? "，Chat 安全桥接" : "") +
                     "，权限：" + settings.LaunchPermissions.DisplayName +
                     (settings.NoAltScreen ? "，中文输入兼容" : "") +
                     (settings.SessionIsolationEnabled ? "，会话隔离" : "") + "）" +
@@ -766,7 +1320,8 @@ namespace CodexCliProfileManager
             }
             catch (Exception ex)
             {
-                lblStatus.Text = "设置保存失败：" + ex.Message;
+                if (lblStatus != null && !lblStatus.IsDisposed)
+                    lblStatus.Text = "设置保存失败：" + ex.Message;
             }
         }
 
@@ -787,13 +1342,11 @@ namespace CodexCliProfileManager
             using (var dialog = new OpenFileDialog())
             {
                 dialog.Title = "选择 Codex CLI 可执行文件";
-                dialog.Filter = "可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*";
+                dialog.Filter = "Codex CLI (codex.exe;codex.cmd)|codex.exe;codex.cmd|可执行文件 (*.exe;*.cmd)|*.exe;*.cmd|所有文件 (*.*)|*.*";
                 dialog.CheckFileExists = true;
                 if (File.Exists(txtCodexPath.Text)) dialog.FileName = txtCodexPath.Text;
                 if (dialog.ShowDialog(this) == DialogResult.OK)
-                {
                     txtCodexPath.Text = dialog.FileName;
-                }
             }
         }
 
@@ -843,34 +1396,79 @@ namespace CodexCliProfileManager
             return "\"" + (value ?? "").Replace("\"", "\\\"") + "\"";
         }
 
-        // ---------- UI 辅助 ----------
+        // ---------- UI 辅助与高 DPI 工厂 ----------
 
-        private static void DrawNavigationTab(object sender, DrawItemEventArgs args)
+        /// <summary>消除原生 TabControl 在深色模式下四周残留系统浅色 3D 边框的自绘容器。</summary>
+        private sealed class ThemedTabControl : TabControl
+        {
+            private const int WmPaint = 0x000F;
+            private ThemePalette palette = ThemePalette.Light;
+
+            public ThemedTabControl()
+            {
+                WinTheme.EnableDoubleBuffering(this);
+            }
+
+            public void ApplyPalette(ThemePalette next)
+            {
+                palette = next ?? ThemePalette.Light;
+                Invalidate();
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                if (m.Msg == WmPaint && palette != null && TabCount > 0)
+                {
+                    using (Graphics g = CreateGraphics())
+                    {
+                        Rectangle pageRect = DisplayRectangle;
+                        Rectangle stripFill = new Rectangle(0, 0, Width, Math.Max(0, pageRect.Top));
+                        int lastTabRight = GetTabRect(TabCount - 1).Right;
+                        if (lastTabRight < Width)
+                        {
+                            using (var stripBrush = new SolidBrush(palette.Canvas))
+                                g.FillRectangle(stripBrush, lastTabRight, 0, Width - lastTabRight, stripFill.Height);
+                        }
+
+                        // 覆盖系统自带的 3D 亮白凸起边框为干净的 1px 主题分隔框
+                        Rectangle borderOuter = Rectangle.Inflate(pageRect, 2, 2);
+                        using (var maskPen = new Pen(palette.Surface, 4F))
+                            g.DrawRectangle(maskPen, pageRect.Left - 1, pageRect.Top - 1, pageRect.Width + 2, pageRect.Height + 2);
+                        using (var dividerPen = new Pen(palette.Divider, 1F))
+                            g.DrawRectangle(dividerPen, borderOuter.Left, pageRect.Top - 1,
+                                Math.Max(1, Width - borderOuter.Left - 1), Math.Max(1, Height - pageRect.Top));
+                    }
+                }
+            }
+        }
+
+        private void DrawNavigationTab(object sender, DrawItemEventArgs args)
         {
             var tabs = (TabControl)sender;
-            if (args.Index < 0) return;
+            if (args.Index < 0 || args.Index >= tabs.TabPages.Count) return;
             bool selected = args.Index == tabs.SelectedIndex;
-            using (var background = new SolidBrush(selected ? AccentSurface : Canvas))
+            using (var background = new SolidBrush(selected ? currentPalette.AccentSurface : currentPalette.Canvas))
                 args.Graphics.FillRectangle(background, args.Bounds);
             if (selected)
             {
-                int lineHeight = Math.Max(2, (int)(args.Graphics.DpiY / 48));
-                using (var underline = new SolidBrush(Accent))
+                int lineHeight = Math.Max(2, (int)Math.Round(args.Graphics.DpiY / 42.0));
+                using (var underline = new SolidBrush(currentPalette.Accent))
                     args.Graphics.FillRectangle(underline, args.Bounds.Left,
                         args.Bounds.Bottom - lineHeight, args.Bounds.Width, lineHeight);
             }
             TextRenderer.DrawText(args.Graphics, tabs.TabPages[args.Index].Text, tabs.Font,
-                args.Bounds, selected ? Accent : Muted,
+                args.Bounds, selected ? currentPalette.Accent : currentPalette.Muted,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-            if ((args.State & DrawItemState.Focus) != 0)
-                ControlPaint.DrawFocusRectangle(args.Graphics, Rectangle.Inflate(args.Bounds, -4, -4));
         }
 
-        private static TabPage MakePage(string title)
+        private TabPage MakePage(string title)
         {
             var page = new TabPage(title);
-            page.BackColor = Color.White;
+            page.BackColor = currentPalette.Surface;
+            page.ForeColor = currentPalette.Ink;
             page.Padding = new Padding(12);
+            WinTheme.EnableDoubleBuffering(page);
             return page;
         }
 
@@ -880,19 +1478,20 @@ namespace CodexCliProfileManager
             form.Dock = DockStyle.Top;
             form.AutoSize = true;
             form.ColumnCount = 2;
-            form.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148F));
+            form.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             form.Padding = new Padding(12, 8, 18, 18);
+            WinTheme.EnableDoubleBuffering(form);
             return form;
         }
 
-        /// <summary>包装可滚动表单，并在容器宽度变化时自动同步说明文本的换行宽度。</summary>
-        private static Control WrapScrollable(TableLayoutPanel form)
+        private Control WrapScrollable(TableLayoutPanel form)
         {
             var panel = new StableScrollPanel();
             panel.Dock = DockStyle.Fill;
             panel.AutoScroll = true;
-            panel.BackColor = Color.White;
+            panel.BackColor = currentPalette.Surface;
+            panel.Tag = "surface";
             panel.Controls.Add(form);
             EventHandler syncWidths = delegate
             {
@@ -908,10 +1507,14 @@ namespace CodexCliProfileManager
         {
             private bool allowScrollToControl;
 
+            public StableScrollPanel()
+            {
+                WinTheme.EnableDoubleBuffering(this);
+            }
+
             protected override Point ScrollToControl(Control activeControl)
             {
                 if (allowScrollToControl) return base.ScrollToControl(activeControl);
-                // 避免切换折叠区或内部视图时，WinForms 因焦点/布局变化强制把滚动条拉回顶部。
                 return DisplayRectangle.Location;
             }
 
@@ -924,10 +1527,6 @@ namespace CodexCliProfileManager
             }
         }
 
-        /// <summary>
-        /// 防止收起状态下滚轮误触切换选项：列表未展开时把 WM_MOUSEWHEEL 透传给外层滚动容器，
-        /// 展开后仍可正常用滚轮浏览下拉项。
-        /// </summary>
         private sealed class NoWheelComboBox : ComboBox
         {
             private const int WmMouseWheel = 0x020A;
@@ -958,34 +1557,47 @@ namespace CodexCliProfileManager
 
         private static void UpdateAdaptiveLabelWidths(Control parent, int fullWidth)
         {
+            int leftColWidth = 160;
+            var parentTable = parent as TableLayoutPanel;
+            if (parentTable != null && parentTable.ColumnCount >= 2 && parentTable.Controls.Count > 0)
+            {
+                int[] widths = parentTable.GetColumnWidths();
+                if (widths != null && widths.Length >= 2 && widths[0] > 80)
+                    leftColWidth = widths[0] + 12;
+            }
+
             foreach (Control child in parent.Controls)
             {
                 var label = child as Label;
-                if (label != null && Equals(label.Tag, "adaptive-full"))
+                string tagStr = label == null ? "" : (label.Tag as string ?? "");
+                if (label != null && tagStr.Contains("adaptive-full"))
                 {
                     label.MaximumSize = new Size(fullWidth, 0);
                 }
-                else if (label != null && Equals(label.Tag, "adaptive-field"))
+                else if (label != null && tagStr.Contains("adaptive-field"))
                 {
-                    label.MaximumSize = new Size(Math.Max(220, fullWidth - 156), 0);
+                    label.MaximumSize = new Size(Math.Max(220, fullWidth - leftColWidth), 0);
                 }
                 if (child.HasChildren)
                     UpdateAdaptiveLabelWidths(child, fullWidth);
             }
         }
 
-        private static TextBox MakeTextBox(string text)
+        private TextBox MakeTextBox(string text)
         {
             var box = new TextBox();
             box.Text = text;
             box.Dock = DockStyle.Top;
             box.BorderStyle = BorderStyle.FixedSingle;
+            box.BackColor = currentPalette.InputBack;
+            box.ForeColor = currentPalette.Ink;
             box.Margin = new Padding(3, 4, 3, 2);
             return box;
         }
 
         /// <summary>
-        /// 单行输入框/下拉框 + 右侧操作按钮组合容器，按内容与 DPI 自适应行高，避免高缩放下裁切下方提示语。
+        /// 单行输入框/下拉框 + 右侧操作按钮组合容器，操作列全部使用 SizeType.AutoSize，
+        /// 保证在 100% / 125% / 150% / 200% 任意 DPI 下按钮绝不被挤压裁切。
         /// </summary>
         private static TableLayoutPanel MakeInlineFieldRow(Control fieldControl, params Button[] actionButtons)
         {
@@ -1007,64 +1619,50 @@ namespace CodexCliProfileManager
             for (int i = 0; i < actionButtons.Length; i++)
             {
                 Button btn = actionButtons[i];
-                int colWidth = btn.Width + 6;
-                row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, colWidth));
+                row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                btn.MinimumSize = new Size(Math.Max(54, btn.MinimumSize.Width), 28);
                 btn.Height = 28;
                 btn.Dock = DockStyle.None;
-                btn.Anchor = AnchorStyles.Left | AnchorStyles.Right;
-                btn.Margin = new Padding(6, 2, 0, 2);
+                btn.Anchor = AnchorStyles.Left;
+                btn.Margin = new Padding(4, 2, 0, 2);
                 row.Controls.Add(btn, i + 1, 0);
             }
             return row;
         }
 
-        private static Button MakeButton(string text, Color back, Color fore, int width, string glyph = null)
+        private Button MakeThemedButton(string text, ButtonRole role, int minWidth, int height = 34, string glyph = null)
         {
+            var meta = new ButtonRoleMeta(role, glyph);
             var button = new Button();
             button.Text = text;
-            button.Width = width;
-            button.Height = 36;
+            button.AutoSize = true;
+            button.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            button.MinimumSize = new Size(minWidth, height);
+            button.Padding = new Padding(8, 0, 8, 0);
             button.FlatStyle = FlatStyle.Flat;
             button.FlatAppearance.BorderSize = 0;
-            button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.25F);
-            button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(back, 0.06F);
-            button.BackColor = back;
-            button.ForeColor = fore;
             button.Margin = new Padding(8, 0, 0, 0);
-            button.Cursor = Cursors.Hand;
-            if (glyph != null) ApplyButtonIcon(button, glyph);
+            button.Tag = meta;
 
-            // 禁用态自动切为柔和浅灰，避免主色按钮禁用后出现深绿底配暗灰字的割裂感。
-            button.EnabledChanged += delegate
-            {
-                if (button.Enabled)
-                {
-                    button.BackColor = back;
-                    button.ForeColor = fore;
-                    button.Cursor = Cursors.Hand;
-                }
-                else
-                {
-                    button.BackColor = DisabledSurface;
-                    button.ForeColor = DisabledInk;
-                    button.Cursor = Cursors.Default;
-                }
-            };
+            button.EnabledChanged += delegate { ApplyButtonTheme(button, meta); };
+            ApplyButtonTheme(button, meta);
             return button;
         }
 
-        private static void ApplyButtonIcon(Button button, string glyph)
+        private void ApplyButtonIcon(Button button, string glyph, Color iconColor)
         {
-            using (var font = new Font("Segoe MDL2 Assets", 10F))
-            using (var screen = Graphics.FromHwnd(IntPtr.Zero))
+            string iconFamily = WinTheme.GetIconFontFamily();
+            using (var font = new Font(iconFamily, 10F))
+            using (Graphics screen = IsHandleCreated ? CreateGraphics() : Graphics.FromHwnd(IntPtr.Zero))
             {
-                if (font.Name != "Segoe MDL2 Assets") return;
-                int iconSize = (int)Math.Ceiling(16 * screen.DpiX / 96);
-                int padRight = (int)Math.Ceiling(4 * screen.DpiX / 96);
+                if (!String.Equals(font.Name, iconFamily, StringComparison.OrdinalIgnoreCase)) return;
+                int iconSize = (int)Math.Ceiling(16 * screen.DpiX / 96.0);
+                int padRight = (int)Math.Ceiling(4 * screen.DpiX / 96.0);
+                Image previous = button.Image;
                 var image = new Bitmap(iconSize + padRight, iconSize);
                 image.SetResolution(screen.DpiX, screen.DpiY);
-                using (var graphics = Graphics.FromImage(image))
-                using (var brush = new SolidBrush(button.ForeColor))
+                using (Graphics graphics = Graphics.FromImage(image))
+                using (var brush = new SolidBrush(iconColor))
                 using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
                     graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
@@ -1072,20 +1670,24 @@ namespace CodexCliProfileManager
                 }
                 button.Image = image;
                 button.TextImageRelation = TextImageRelation.ImageBeforeText;
-                button.Disposed += delegate { image.Dispose(); };
+                if (previous != null) previous.Dispose();
             }
         }
 
-        private static void AddSection(TableLayoutPanel form, string title, int row)
+        private void AddSection(TableLayoutPanel form, string title, int row)
         {
             AddFullRow(form, new Label
             {
-                Text = title, ForeColor = Accent, Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
-                AutoSize = true, Padding = new Padding(0, row == 0 ? 2 : 10, 0, 2)
+                Text = title,
+                ForeColor = currentPalette.Accent,
+                Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold),
+                AutoSize = true,
+                Padding = new Padding(0, row == 0 ? 2 : 10, 0, 2),
+                Tag = "section"
             }, row);
         }
 
-        private static Label AddRow(TableLayoutPanel form, string label, Control control,
+        private Label AddRow(TableLayoutPanel form, string label, Control control,
             string help, int row)
         {
             form.RowCount = Math.Max(form.RowCount, row + 1);
@@ -1093,10 +1695,12 @@ namespace CodexCliProfileManager
             var left = new Label();
             left.Text = label;
             left.AutoSize = true;
+            left.MinimumSize = new Size(134, 0);
             left.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
-            left.ForeColor = Ink;
-            left.Padding = new Padding(0, 7, 0, 0);
+            left.ForeColor = currentPalette.Ink;
+            left.Padding = new Padding(0, 7, 10, 0);
             left.Margin = new Padding(2, 2, 8, 4);
+            left.Tag = "ink";
 
             var right = new TableLayoutPanel();
             right.Dock = DockStyle.Fill;
@@ -1115,8 +1719,11 @@ namespace CodexCliProfileManager
             {
                 hint = new Label
                 {
-                    Text = help, AutoSize = true, ForeColor = Muted,
-                    Padding = new Padding(3, 4, 0, 2), Tag = "adaptive-field"
+                    Text = help,
+                    AutoSize = true,
+                    ForeColor = currentPalette.Muted,
+                    Padding = new Padding(3, 4, 0, 2),
+                    Tag = "adaptive-field|muted"
                 };
                 right.Controls.Add(hint, 0, 1);
             }
