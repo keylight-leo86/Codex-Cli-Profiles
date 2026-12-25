@@ -71,8 +71,20 @@ if ($manifestVersionMatch.Success -and $assemblyVersionMatch.Success -and
 Write-Output "编译器：$compiler"
 Write-Output "输出：  $output"
 
+$compileOut = $output
+$swappedRunningExe = $false
+if (Test-Path -LiteralPath $output) {
+    try {
+        $fs = [System.IO.File]::Open($output, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        $fs.Close()
+    } catch {
+        $compileOut = "$output.new"
+        $swappedRunningExe = $true
+    }
+}
+
 & $compiler /nologo /optimize+ /target:winexe /platform:anycpu /codepage:65001 `
-    /out:$output `
+    /out:$compileOut `
     /win32manifest:$manifest `
     /win32icon:$icon `
     $catalogResource `
@@ -80,9 +92,21 @@ Write-Output "输出：  $output"
     $sources
 
 if ($LASTEXITCODE -ne 0) {
+    if ($swappedRunningExe -and (Test-Path -LiteralPath $compileOut)) {
+        Remove-Item -LiteralPath $compileOut -Force -ErrorAction SilentlyContinue
+    }
     throw "编译失败，退出码：$LASTEXITCODE"
 }
-Write-Output "已生成：$output"
+
+if ($swappedRunningExe) {
+    $oldBackup = "$output.old"
+    Remove-Item -LiteralPath $oldBackup -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $output -Destination $oldBackup -Force
+    Move-Item -LiteralPath $compileOut -Destination $output -Force
+    Write-Output "检测到旧实例正在运行，已通过原地重命名（.old）完成热替换：$output"
+} else {
+    Write-Output "已生成：$output"
+}
 
 if ($BuildTests) {
     $testSources = $sources | Where-Object { (Split-Path -Leaf $_) -ne 'Program.cs' }

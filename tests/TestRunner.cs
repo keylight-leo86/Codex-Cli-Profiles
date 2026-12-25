@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -1577,10 +1578,77 @@ namespace CodexCliProfileManager
                 "v2.0：进程内 PATH 搜索支持 npm 全局安装的 codex.cmd");
 
             string hostExe, hostArgs;
-            CodexLauncher.ResolveTerminalHostCommand(AppSettings.TerminalWindowsPowerShell, tempRoot, "AAAA",
+            string dummyScript = Path.Combine(tempRoot, "launch.ps1");
+            CodexLauncher.ResolveTerminalHostCommand(AppSettings.TerminalWindowsPowerShell, tempRoot + "\\", dummyScript,
                 out hostExe, out hostArgs);
-            Check(hostExe == "powershell.exe" && hostArgs.Contains("-EncodedCommand AAAA"),
-                "v2.0：终端宿主支持显式选择 Windows PowerShell");
+            Check(hostExe == "powershell.exe" &&
+                hostArgs.Contains("-ExecutionPolicy Bypass -File") &&
+                !hostArgs.Contains("-EncodedCommand"),
+                "v2.0：终端宿主采用自毁 -File 引导脚本替代超长 Base64 -EncodedCommand");
+
+            // 回归测试：末尾带反斜杠的中文工作目录（如 E:\工作\1编程\Codex_code\）与盘符根目录 E:\ 在 CommandLineToArgvW 下绝不吞引号！
+            string trailingSlashDir = @"E:\工作\1编程\Codex_code\";
+            Check(CodexLauncher.NormalizeWorkingDirectory(trailingSlashDir) == @"E:\工作\1编程\Codex_code" &&
+                CodexLauncher.NormalizeWorkingDirectory(@"E:\") == @"E:\",
+                "v2.0：NormalizeWorkingDirectory 剥离普通目录末尾反斜杠并保留盘符根目录");
+
+            string wtCmdLine = "wt.exe -w 0 nt -d " + CodexLauncher.QuoteArg(trailingSlashDir) + " " +
+                CodexLauncher.QuoteArg(@"C:\Users\20328\AppData\Local\Microsoft\WindowsApps\pwsh.exe") +
+                " -NoExit -ExecutionPolicy Bypass -File " + CodexLauncher.QuoteArg(@"C:\Temp\ccpm-launch-1.ps1");
+            string[] parsedArgv = SplitWin32CommandLine(wtCmdLine);
+            Check(parsedArgv.Length == 12 &&
+                parsedArgv[5] == trailingSlashDir &&
+                parsedArgv[6] == @"C:\Users\20328\AppData\Local\Microsoft\WindowsApps\pwsh.exe" &&
+                parsedArgv[11] == @"C:\Temp\ccpm-launch-1.ps1",
+                "v2.0：QuoteArg 遵循 Win32 CommandLineToArgvW 规范，末尾反斜杠目录绝不吞并后续 pwsh.exe 参数",
+                String.Join(" | ", parsedArgv));
+
+            string rootDriveCmd = "wt.exe -d " + CodexLauncher.QuoteArg(@"E:\") + " pwsh.exe";
+            string[] rootArgv = SplitWin32CommandLine(rootDriveCmd);
+            Check(rootArgv.Length == 4 && rootArgv[2] == @"E:\" && rootArgv[3] == "pwsh.exe",
+                "v2.0：QuoteArg 对盘符根目录 E:\\ 同样严格反转义，不吞闭合双引号");
+
+            // 回归测试：自毁引导脚本在独立子进程（不继承父进程环境变量，模拟 wt.exe 跨进程开新标签页）中准确解密 DPAPI 密钥并自删脚本文件
+            string fakeCodexDump = Path.Combine(tempRoot, "dump-env.cmd");
+            string dumpOutFile = Path.Combine(tempRoot, "dumped-key.txt");
+            File.WriteAllText(fakeCodexDump,
+                "@echo off\r\n" +
+                "echo %CODEX_CLI_PM_KEY_TEST_PROV%| findstr /r \".\" > \"" + dumpOutFile + "\"\r\n",
+                Encoding.ASCII);
+            var bootstrapSettings = new AppSettings
+            {
+                Profile = "wt-tab-test",
+                ProviderModeIndex = AppSettings.ModeCustomResponses,
+                ProviderId = "test_prov",
+                ProviderName = "Test",
+                Model = "deepseek-v4-flash",
+                BaseUrl = "https://api.example.com",
+                MainKeyEnv = "",
+                MainApiKey = "sk-wt-tab-dpapi-ok",
+                WorkDir = tempRoot + "\\"
+            };
+            string bootScript = CodexLauncher.WriteLaunchBootstrapScript(
+                bootstrapSettings, Path.Combine(tempRoot, "models.json"), fakeCodexDump,
+                "wt-tab-test", CodexLauncher.NormalizeWorkingDirectory(bootstrapSettings.WorkDir),
+                new List<string> { "--profile", "wt-tab-test" });
+            string rawScriptOnDisk = File.ReadAllText(bootScript, Encoding.UTF8);
+            Check(!rawScriptOnDisk.Contains("sk-wt-tab-dpapi-ok"),
+                "v2.0：引导脚本磁盘内容绝不包含明文 API Key（全程 DPAPI 密文）");
+
+            var bootPsi = new ProcessStartInfo("powershell.exe",
+                "-NoProfile -ExecutionPolicy Bypass -File " + CodexLauncher.QuoteArg(bootScript))
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            using (Process bootProc = Process.Start(bootPsi))
+            {
+                bootProc.WaitForExit(10000);
+            }
+            string dumped = File.Exists(dumpOutFile) ? File.ReadAllText(dumpOutFile, Encoding.ASCII).Trim() : "";
+            Check(!File.Exists(bootScript) && dumped == "sk-wt-tab-dpapi-ok",
+                "v2.0：自毁引导脚本执行后立即自删并在无父环境继承的终端内准确解密注入 API Key",
+                "exists=" + File.Exists(bootScript) + ", dumped=" + dumped);
 
             // 5. 注册表代理字符串解析（支持多协议映射与裸 host:port，过滤 socks）。
             Uri p1 = WinTheme.ParseRegistryProxyServer("127.0.0.1:12000");
@@ -1837,7 +1905,9 @@ namespace CodexCliProfileManager
                 summaries[0].BaseUrl == "https://openrouter.ai/api/v1",
                 "v2.0：ProfileStore 提取模式标签、服务商名称与 Base URL 供六列表格展示");
 
-            using (var form = new MainForm())
+            using (var form = new MainForm(
+                Path.Combine(tempRoot, "isolated-ui-data"),
+                Path.Combine(tempRoot, "isolated-ui-home")))
             {
                 Check(form.Text.Contains("v2.0.0") && form.AllowDrop && form.KeyPreview,
                     "v2.0：MainForm 实例化、v2.0.0 标题、拖拽与全局快捷键初始化正常");
@@ -1884,6 +1954,34 @@ namespace CodexCliProfileManager
                     int code;
                     return parts.Length >= 2 && Int32.TryParse(parts[1], out code) ? code : -1;
                 }
+            }
+        }
+
+        [DllImport("shell32.dll", SetLastError = true)]
+        private static extern IntPtr CommandLineToArgvW(
+            [MarshalAs(UnmanagedType.LPWStr)] string lpCmdLine, out int pNumArgs);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr hMem);
+
+        private static string[] SplitWin32CommandLine(string commandLine)
+        {
+            int count;
+            IntPtr ptr = CommandLineToArgvW(commandLine, out count);
+            if (ptr == IntPtr.Zero) throw new InvalidOperationException("CommandLineToArgvW failed");
+            try
+            {
+                var args = new string[count];
+                for (int i = 0; i < count; i++)
+                {
+                    IntPtr itemPtr = Marshal.ReadIntPtr(ptr, i * IntPtr.Size);
+                    args[i] = Marshal.PtrToStringUni(itemPtr);
+                }
+                return args;
+            }
+            finally
+            {
+                LocalFree(ptr);
             }
         }
 

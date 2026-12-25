@@ -198,26 +198,56 @@ namespace CodexCliProfileManager
         }
 
         /// <summary>
+        /// 规范化启动工作目录：非盘符根目录一律剥离末尾反斜杠（如 "E:\工作\Codex_code\" -> "E:\工作\Codex_code"），
+        /// 盘符根目录保持 "E:\"，配合遵循 CommandLineToArgvW 规则的 QuoteArg 彻底消除 wt.exe 0x8007010b 目录参数吞引号错误。
+        /// </summary>
+        public static string NormalizeWorkingDirectory(string workDir)
+        {
+            string trimmed = (workDir ?? "").Trim().Trim('"');
+            if (trimmed.Length == 0) trimmed = Environment.CurrentDirectory;
+            try
+            {
+                string full = Path.GetFullPath(trimmed);
+                string root = Path.GetPathRoot(full);
+                if (!String.IsNullOrEmpty(root))
+                {
+                    string normFull = full.TrimEnd('\\', '/') + "\\";
+                    string normRoot = root.TrimEnd('\\', '/') + "\\";
+                    if (String.Equals(normFull, normRoot, StringComparison.OrdinalIgnoreCase))
+                        return normRoot;
+                }
+                return full.TrimEnd('\\', '/');
+            }
+            catch
+            {
+                return trimmed.Length > 3 ? trimmed.TrimEnd('\\', '/') : trimmed;
+            }
+        }
+
+        /// <summary>
         /// 按用户首选终端宿主（自动 / Windows Terminal / PowerShell 7 / Windows PowerShell）启动 codex。
-        /// Chat Completions 模式自动生成一次性本地会话令牌并注入伴随桥接进程。
+        /// 采用 UTF-8 BOM 自毁引导脚本（首行立即删除自身）+ DPAPI 内存解密传递环境变量：
+        /// 1) 避免 -EncodedCommand 在终端产生数千字符的 Base64 乱码屏；
+        /// 2) 彻底解决 wt.exe 复用已打开的 WindowsTerminal.exe 进程开新标签页时丢失父进程环境变量的问题；
+        /// 3) API Key 在引导脚本瞬时存活期内亦为 DPAPI 密文，绝无明文落盘或命令行暴露。
         /// </summary>
         public static void Launch(AppSettings settings, string modelCatalogPath,
             IList<string> sessionArguments, string sessionCwd)
         {
+            CleanupStaleBootstrapScripts();
+
             string codex = FindCodexExe(settings.CodexPath);
             string profile = settings.Profile.Trim();
-            string workDir = ResolveSessionWorkDir(sessionCwd, settings.WorkDir);
+            string rawWorkDir = ResolveSessionWorkDir(sessionCwd, settings.WorkDir);
+            string workDir = NormalizeWorkingDirectory(rawWorkDir);
             List<string> launchArguments = BuildLaunchArguments(settings, sessionArguments);
-            string command = settings.ChatCompletionsMode
-                ? BuildChatBridgeLaunchScript(codex, profile, workDir, settings.ProviderId.Trim(), launchArguments)
-                : "$host.UI.RawUI.WindowTitle = 'Codex CLI - " + PsSingle(profile) + "'; " +
-                  "Set-Location -LiteralPath '" + PsSingle(workDir) + "'; " +
-                  "& '" + PsSingle(codex) + "' " + BuildPowerShellArguments(launchArguments);
-            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
+
+            string bootstrapPath = WriteLaunchBootstrapScript(
+                settings, modelCatalogPath, codex, profile, workDir, launchArguments);
 
             string hostExecutable;
             string hostArguments;
-            ResolveTerminalHostCommand(settings.TerminalHost, workDir, encoded, out hostExecutable, out hostArguments);
+            ResolveTerminalHostCommand(settings.TerminalHost, workDir, bootstrapPath, out hostExecutable, out hostArguments);
 
             var psi = new ProcessStartInfo();
             psi.FileName = hostExecutable;
@@ -227,44 +257,163 @@ namespace CodexCliProfileManager
             psi.WindowStyle = ProcessWindowStyle.Normal;
             psi.WorkingDirectory = workDir;
             ApplyChildEnvironment(psi, settings, modelCatalogPath);
+
+            try
+            {
+                using (Process.Start(psi))
+                {
+                }
+            }
+            catch
+            {
+                AtomicFile.TryDeleteSilently(bootstrapPath);
+                throw;
+            }
+        }
+
+        internal static string WriteLaunchBootstrapScript(AppSettings settings, string modelCatalogPath,
+            string codexExe, string profile, string workDir, List<string> launchArguments)
+        {
+            string scriptPath = Path.Combine(Path.GetTempPath(),
+                "ccpm-launch-" + Guid.NewGuid().ToString("N") + ".ps1");
+            string content = BuildLaunchBootstrapScriptContent(
+                settings, modelCatalogPath, codexExe, profile, workDir, launchArguments);
+            File.WriteAllText(scriptPath, content, new UTF8Encoding(true));
+            return scriptPath;
+        }
+
+        internal static string BuildLaunchBootstrapScriptContent(AppSettings settings, string modelCatalogPath,
+            string codexExe, string profile, string workDir, List<string> launchArguments)
+        {
+            var sb = new StringBuilder();
+            // 第一行：PowerShell 解析完脚本 AST 后立即自删临时文件
+            sb.AppendLine("Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue");
+
+            // 在目标终端标签页进程内显式注入子进程所需环境变量（兼容 wt.exe 跨进程标签页移交）
+            if (!String.IsNullOrWhiteSpace(modelCatalogPath))
+                sb.Append("$env:CODEX_CLI_PM_MODEL_CATALOG = '").Append(PsSingle(modelCatalogPath)).AppendLine("'");
+
+            if (settings.SessionIsolationEnabled)
+            {
+                string isolatedHome = CodexHomes.ResolveIsolatedHome(settings.SessionIsolationHome);
+                CodexHomes.ValidateIsolatedHome(isolatedHome, CodexHomes.SharedHome());
+                Directory.CreateDirectory(isolatedHome);
+                sb.Append("$env:CODEX_HOME = '").Append(PsSingle(isolatedHome)).AppendLine("'");
+            }
+
+            if (settings.UnixShellEnabled)
+            {
+                string bashPath = ResolveBashPath(settings);
+                string unixPrefix = ShellEnvironment.BuildUnixPath(bashPath, "");
+                unixPrefix = (unixPrefix ?? "").TrimEnd(';');
+                if (unixPrefix.Length > 0)
+                {
+                    sb.Append("$_ccpmUnix = '").Append(PsSingle(unixPrefix)).AppendLine("'");
+                    sb.AppendLine("if (-not $env:PATH.StartsWith($_ccpmUnix + ';', [StringComparison]::OrdinalIgnoreCase)) { $env:PATH = $_ccpmUnix + ';' + $env:PATH }");
+                    sb.AppendLine("Remove-Variable _ccpmUnix -ErrorAction SilentlyContinue");
+                }
+            }
+
+            string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
+            string protectedKey = (settings.CustomProviderMode && !String.IsNullOrWhiteSpace(cleanedKey))
+                ? Crypto.ProtectSecret(cleanedKey)
+                : "";
+
+            if (settings.CustomProviderMode && !String.IsNullOrEmpty(protectedKey))
+            {
+                sb.AppendLine("Add-Type -AssemblyName System.Security -ErrorAction SilentlyContinue");
+                sb.Append("$_ccpmSecret = [System.Text.Encoding]::UTF8.GetString([System.Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String('")
+                    .Append(PsSingle(protectedKey))
+                    .Append("'), [System.Text.Encoding]::UTF8.GetBytes('")
+                    .Append(PsSingle(Crypto.EntropyLabel))
+                    .AppendLine("'), [System.Security.Cryptography.DataProtectionScope]::CurrentUser))");
+            }
+
             if (settings.ChatCompletionsMode)
             {
                 string keyEnv = TomlGenerator.GetEffectiveMainKeyEnvName(settings);
-                string cleanedKey = AppSettings.CleanApiKey(settings.MainApiKey);
-                string effectiveKey = !String.IsNullOrWhiteSpace(cleanedKey)
-                    ? cleanedKey
-                    : AppSettings.CleanApiKey(Environment.GetEnvironmentVariable(keyEnv) ?? "");
+                string sessionToken = ChatCompletionsBridge.GenerateSessionToken();
+                sb.Append("$env:").Append(ChatCompletionsBridge.UpstreamEnvName)
+                    .Append(" = '").Append(PsSingle(AppSettings.CleanBaseUrl(settings.BaseUrl))).AppendLine("'");
+                sb.Append("$env:").Append(ChatCompletionsBridge.KeyEnvPointerName)
+                    .Append(" = '").Append(PsSingle(keyEnv)).AppendLine("'");
+                sb.Append("$env:").Append(ChatCompletionsBridge.LocalTokenEnvName)
+                    .Append(" = '").Append(PsSingle(sessionToken)).AppendLine("'");
 
-                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamEnvName] =
-                    AppSettings.CleanBaseUrl(settings.BaseUrl);
-                psi.EnvironmentVariables[ChatCompletionsBridge.KeyEnvPointerName] = keyEnv;
-                psi.EnvironmentVariables[ChatCompletionsBridge.UpstreamKeyEnvName] = effectiveKey;
-                psi.EnvironmentVariables[ChatCompletionsBridge.LocalTokenEnvName] =
-                    ChatCompletionsBridge.GenerateSessionToken();
+                if (!String.IsNullOrEmpty(protectedKey))
+                {
+                    sb.Append("$env:").Append(ChatCompletionsBridge.UpstreamKeyEnvName).AppendLine(" = $_ccpmSecret");
+                    sb.AppendLine("Remove-Variable _ccpmSecret -ErrorAction SilentlyContinue");
+                }
+                else
+                {
+                    sb.Append("$env:").Append(ChatCompletionsBridge.UpstreamKeyEnvName)
+                        .Append(" = [Environment]::GetEnvironmentVariable('").Append(PsSingle(keyEnv)).AppendLine("')");
+                }
+
+                sb.AppendLine(BuildChatBridgeLaunchScript(
+                    codexExe, profile, workDir, settings.ProviderId.Trim(), launchArguments));
             }
-            using (Process.Start(psi))
+            else
+            {
+                if (settings.CustomProviderMode && !String.IsNullOrEmpty(protectedKey))
+                {
+                    string keyEnv = TomlGenerator.GetEffectiveMainKeyEnvName(settings);
+                    sb.Append("$env:").Append(keyEnv).AppendLine(" = $_ccpmSecret");
+                    sb.AppendLine("Remove-Variable _ccpmSecret -ErrorAction SilentlyContinue");
+                }
+
+                sb.Append("$host.UI.RawUI.WindowTitle = 'Codex CLI - ").Append(PsSingle(profile)).AppendLine("'");
+                sb.Append("Set-Location -LiteralPath '").Append(PsSingle(workDir)).AppendLine("'");
+                sb.Append("& '").Append(PsSingle(codexExe)).Append("' ").AppendLine(BuildPowerShellArguments(launchArguments));
+            }
+
+            return sb.ToString();
+        }
+
+        private static void CleanupStaleBootstrapScripts()
+        {
+            try
+            {
+                string tempDir = Path.GetTempPath();
+                DateTime cutoff = DateTime.UtcNow.AddMinutes(-3);
+                foreach (string file in Directory.GetFiles(tempDir, "ccpm-launch-*.ps1"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) < cutoff)
+                            File.Delete(file);
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+            catch
             {
             }
         }
 
         internal static void ResolveTerminalHostCommand(string preferredHost, string workDir,
-            string encodedPowerShellCommand, out string executable, out string arguments)
+            string bootstrapScriptPath, out string executable, out string arguments)
         {
             string mode = AppSettings.NormalizeTerminalHost(preferredHost);
+            string normalizedDir = NormalizeWorkingDirectory(workDir);
             string pwsh = FindPowerShell7();
             string winPs = "powershell.exe";
+            string psArgs = "-NoExit -ExecutionPolicy Bypass -File " + QuoteArg(bootstrapScriptPath);
 
             if (mode == AppSettings.TerminalWindowsPowerShell)
             {
                 executable = winPs;
-                arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+                arguments = psArgs;
                 return;
             }
 
             if (mode == AppSettings.TerminalPowerShell7)
             {
                 executable = !String.IsNullOrEmpty(pwsh) ? pwsh : winPs;
-                arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+                arguments = psArgs;
                 return;
             }
 
@@ -275,13 +424,12 @@ namespace CodexCliProfileManager
             if (!String.IsNullOrEmpty(wt))
             {
                 executable = wt;
-                arguments = "-w 0 nt -d " + QuoteArg(workDir) + " " + QuoteArg(shellExe) +
-                    " -NoExit -EncodedCommand " + encodedPowerShellCommand;
+                arguments = "-w 0 nt -d " + QuoteArg(normalizedDir) + " " + QuoteArg(shellExe) + " " + psArgs;
                 return;
             }
 
             executable = shellExe;
-            arguments = "-NoExit -EncodedCommand " + encodedPowerShellCommand;
+            arguments = psArgs;
         }
 
         internal static string FindWindowsTerminal()
@@ -678,9 +826,44 @@ namespace CodexCliProfileManager
             return String.Join(" ", encoded.ToArray());
         }
 
+        /// <summary>
+        /// 遵循 Win32 CommandLineToArgvW / C++ CRT 规范的参数引号转义：
+        /// 对双引号前的 N 个反斜杠翻倍为 2N+1 个，对闭合引号前的末尾 N 个反斜杠翻倍为 2N 个，
+        /// 彻底杜绝 "E:\工作\Codex_code\" 末尾反斜杠吃掉闭合双引号导致参数粘连的 Bug。
+        /// </summary>
         public static string QuoteArg(string value)
         {
-            return "\"" + (value ?? "").Replace("\"", "\\\"") + "\"";
+            string s = value ?? "";
+            var sb = new StringBuilder(s.Length + 8);
+            sb.Append('"');
+            int backslashes = 0;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\\')
+                {
+                    backslashes++;
+                }
+                else if (c == '"')
+                {
+                    sb.Append('\\', backslashes * 2 + 1);
+                    sb.Append('"');
+                    backslashes = 0;
+                }
+                else
+                {
+                    if (backslashes > 0)
+                    {
+                        sb.Append('\\', backslashes);
+                        backslashes = 0;
+                    }
+                    sb.Append(c);
+                }
+            }
+            if (backslashes > 0)
+                sb.Append('\\', backslashes * 2);
+            sb.Append('"');
+            return sb.ToString();
         }
 
         private static string PsSingle(string value)

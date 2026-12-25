@@ -179,10 +179,19 @@ namespace CodexCliProfileManager
         private int sessionRefreshGeneration;
 
         public MainForm()
+            : this(null, null)
         {
-            codexHome = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
-            string appDataDir = PortablePaths.DataDirectory;
+        }
+
+        internal MainForm(string overrideDataDirectory, string overrideCodexHome)
+        {
+            codexHome = String.IsNullOrWhiteSpace(overrideCodexHome)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex")
+                : overrideCodexHome;
+            string appDataDir = String.IsNullOrWhiteSpace(overrideDataDirectory)
+                ? PortablePaths.DataDirectory
+                : overrideDataDirectory;
+            Directory.CreateDirectory(appDataDir);
             settingsPath = Path.Combine(appDataDir, "settings.txt");
             providersPath = Path.Combine(appDataDir, "providers.v1.dat");
             modelCatalogPath = Path.Combine(appDataDir, "models.v1.json");
@@ -532,6 +541,11 @@ namespace CodexCliProfileManager
                 if (elapsedTimer != null) elapsedTimer.Stop();
                 if (systemMonitorTimer != null) systemMonitorTimer.Stop();
                 SaveSettings();
+            };
+            Disposed += delegate
+            {
+                if (elapsedTimer != null) { elapsedTimer.Stop(); elapsedTimer.Dispose(); }
+                if (systemMonitorTimer != null) { systemMonitorTimer.Stop(); systemMonitorTimer.Dispose(); }
             };
 
             ResumeLayout(true);

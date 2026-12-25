@@ -7,8 +7,9 @@ namespace CodexCliProfileManager
     /// <summary>API Key 的 DPAPI 加解密。密文只能由当前 Windows 用户在本机解开。</summary>
     internal static class Crypto
     {
+        public const string EntropyLabel = "CodexCliProfileManager.ProviderKey.v1";
         private static readonly byte[] SecretEntropy =
-            Encoding.UTF8.GetBytes("CodexCliProfileManager.ProviderKey.v1");
+            Encoding.UTF8.GetBytes(EntropyLabel);
 
         public static string ProtectSecret(string value)
         {
